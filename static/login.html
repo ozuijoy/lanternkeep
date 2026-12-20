@@ -1,0 +1,28 @@
+<!doctype html>
+<html data-i18n-doc-title="login.doc_title">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title></title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body class="login-body">
+<main class="login-card">
+  <div class="brand-row"><span class="logo-dot"></span><h1 data-i18n="app.name"></h1></div>
+  <p class="muted" data-i18n="login.subtitle"></p>
+  <form id="login-form" autocomplete="on">
+    <label for="password" data-i18n="login.password"></label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    <button type="submit" class="primary" data-i18n="login.submit"></button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+  <div class="login-footer">
+    <label for="lang-select" class="sr-only" data-i18n="common.language"></label>
+    <select id="lang-select" data-i18n-aria-label="common.language"></select>
+  </div>
+</main>
+<script src="/static/i18n.js"></script>
+<script src="/static/login.js"></script>
+</body>
+</html>
