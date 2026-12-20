@@ -47,6 +47,10 @@ English: [README.md](README.md)
 5. **啟動**後開啟面板分配的網址（例如 `http://你的IP:連接埠/`），以 `APP_PASSWORD` 登入。
 6. 到「設定 → 模型供應商」新增一個相容 OpenAI 的供應商，按「取得模型清單」，再到「設定 → 一般」選擇預設對話模型，就能開始對話。
 
+### Buildpack／PaaS 平台（Paketo、Heroku 類）
+
+已附 `Procfile`（`web: python app.py`），buildpack 會直接啟動程式，而不是進入互動式 Python。程式監聽 `$PORT`（或 `SERVER_PORT`），預設 8080，平台的容器連接埠請與 `PORT` 一致，或兩者都用 8080。若平台要求填啟動指令，填 `python app.py`。
+
 資料庫結構會在每次啟動時自動套用（編號 SQL 檔，記錄在 `schema_migrations` 表，可重複執行，只做向下相容的變更，絕不刪除使用者資料）。
 
 ### 建立 Neon 資料庫

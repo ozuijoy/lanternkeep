@@ -47,6 +47,10 @@ Lanternkeep is a **self-hosted, single-user personal AI agent web app** written 
 5. **Start** it, open the address the panel assigned (for example `http://your-ip:port/`), and sign in with `APP_PASSWORD`.
 6. Go to Settings → Model providers, add an OpenAI-compatible provider, press "Fetch models", then pick a default chat model under Settings → General, and start chatting.
 
+### Buildpack / PaaS platforms (Paketo, Heroku-style)
+
+A `Procfile` (`web: python app.py`) is included, so buildpacks start the app instead of an interactive Python shell. The app listens on `$PORT` (or `SERVER_PORT`), defaulting to 8080, so set the platform's container port to match `PORT` or leave both at 8080. If the platform asks for a start command instead, use `python app.py`.
+
 The database schema is applied on every start (numbered SQL files tracked in a `schema_migrations` table; idempotent, backward-compatible changes only, never deletes user data).
 
 ### Creating a Neon database
