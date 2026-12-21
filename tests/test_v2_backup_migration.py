@@ -22,7 +22,7 @@ async def test_backup_covers_v2_tables(client, app_server):
     url = make_db("lanternkeep_backup_v2")
     try:
         data = (await client.get("/api/backup/export")).json()
-        assert data["version"] == 2
+        assert data["version"] == 3
         assert any(s["name"] == "backup-skill" for s in data["skills"]) and any(s["builtin"] for s in data["skills"])
         assert any(x["id"] == p["id"] for x in data["projects"])
         assert {"project_id": p["id"], "skill_id": sk["id"]} in data["project_skills"]
@@ -72,7 +72,7 @@ async def test_migration_003_on_v1_database():
         db = Database(url)
         await db.open()
         applied = await db.migrate()
-        assert applied == [3]
+        assert applied == [3, 4]
         assert await db.migrate() == []
         row = await db.fetchrow("SELECT title, project_id FROM conversations WHERE id='old'")
         assert row == {"title": "v1 chat", "project_id": None}

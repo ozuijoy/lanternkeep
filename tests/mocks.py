@@ -120,7 +120,14 @@ def llm_app(ctl: LLMControl) -> Starlette:
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
+    async def echo(request: Request) -> Response:
+        body = await request.body()
+        return JSONResponse({"method": request.method, "body": body.decode("utf-8", "replace"),
+                             "content_type": request.headers.get("content-type", ""),
+                             "x_test": request.headers.get("x-test", "")})
+
     return Starlette(routes=[
+        Route("/echo", echo, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
         Route("/v1/models", models),
         Route("/v1/embeddings", embeddings, methods=["POST"]),
         Route("/v1/rerank", rerank, methods=["POST"]),

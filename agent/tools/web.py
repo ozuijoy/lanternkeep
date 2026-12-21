@@ -275,3 +275,60 @@ async def web_fetch(http: httpx.AsyncClient, url: str, jina_key: str = "", via_j
          "truncated": len(text) > MAX_FETCH_CHARS},
         ensure_ascii=False,
     )
+
+
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+HTTP_BODY_CAP = 100_000
+_DROP_REQ_HEADERS = {"host", "content-length", "transfer-encoding", "connection"}
+
+
+async def http_request(http: httpx.AsyncClient, args: dict[str, Any]) -> dict[str, Any]:
+    """The http_request tool: any method to a public URL (SSRF-guarded), body capped."""
+    from ..netguard import guarded_request
+
+    method = str(args.get("method") or "GET").upper()
+    if method not in HTTP_METHODS:
+        return {"error": f"unsupported method {method}"}
+    url = str(args.get("url") or "").strip()
+    headers: dict[str, str] = {"User-Agent": "lanternkeep/2.0"}
+    raw_h = args.get("headers") or {}
+    if not isinstance(raw_h, dict):
+        return {"error": "headers must be an object"}
+    for k, v in list(raw_h.items())[:50]:
+        if str(k).lower() not in _DROP_REQ_HEADERS:
+            headers[str(k)[:200]] = str(v)[:4000]
+    content: bytes | None = None
+    if args.get("json") is not None:
+        content = json.dumps(args["json"], ensure_ascii=False).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    elif args.get("body") is not None:
+        content = str(args["body"]).encode("utf-8")
+    if content is not None and len(content) > 1_000_000:
+        return {"error": "request body is larger than 1 MB"}
+    try:
+        timeout = max(1.0, min(float(args.get("timeout") or 20), 60.0))
+    except (TypeError, ValueError):
+        timeout = 20.0
+    try:
+        resp, body, final, truncated = await guarded_request(
+            http, method, url, headers=headers, content=content, max_bytes=HTTP_BODY_CAP, timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        return {"error": f"request failed: {type(exc).__name__}"}
+    ctype = resp.headers.get("content-type", "")
+    out: dict[str, Any] = {
+        "url": final, "status": resp.status_code,
+        "headers": {k: v for k, v in list(resp.headers.items())[:40] if k.lower() != "set-cookie"},
+    }
+    textual = not body or ctype.startswith("text/") or any(t in ctype for t in ("json", "xml", "javascript", "form-urlencoded"))
+    if textual:
+        try:
+            out["body"] = body.decode(resp.charset_encoding or "utf-8", errors="replace")
+        except LookupError:
+            out["body"] = body.decode("utf-8", errors="replace")
+    else:
+        out["body"] = None
+        out["body_note"] = f"binary content ({ctype or 'unknown type'}), {len(body)} bytes not shown"
+    if truncated:
+        out["truncated"] = True
+    return out

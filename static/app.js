@@ -68,14 +68,16 @@
     I18N.fillSwitcher($('lang-select'));
     document.addEventListener('i18n:changed', function () {
       I18N.fillSwitcher($('lang-select'));
-      renderConvList(); renderConversation(); renderModelSelect();
+      renderConvList(); renderConversation(true); renderModelSelect(); renderThemeButton();
       if ($('settings-dialog').open) openTab(currentTab);
     });
     bindUI();
     try {
       state.status = await api('GET', '/api/status');
       await Promise.all([loadModels(), loadSettings(), loadConvs()]);
+      if (window.LanternkeepTheme && !window.LanternkeepTheme.stored() && state.settings.ui_theme) setTheme(state.settings.ui_theme, false);
     } catch (e) { fail(e); }
+    renderThemeButton();
     renderModelSelect();
     var last = null;
     try { last = localStorage.getItem('lanternkeep.conv'); } catch (e) { last = null; }
@@ -101,6 +103,7 @@
     var title = el('button', { class: 'conv-title', text: c.title || t('chat.untitled'), title: c.title || '' });
     title.addEventListener('click', function () { openConversation(c.id); closeSidebar(); });
     if (c.active_status) li.appendChild(el('span', { class: 'dot ' + c.active_status, title: t('gen.status_' + c.active_status) }));
+    if (c.is_task) li.appendChild(el('span', { class: 'task-mark', title: t('tasks.conv_badge'), 'aria-label': t('tasks.conv_badge'), text: '\u23F1' }));
     li.appendChild(title);
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.rename'), 'aria-label': t('common.rename'), text: '\u270E', onclick: function () { renameConv(c); } }));
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.delete'), 'aria-label': t('common.delete'), text: '\u2715', onclick: function () { deleteConv(c); } }));
@@ -228,20 +231,41 @@
       ]));
     });
   }
-  function renderConversation() {
+  // A message node is reused when nothing it shows has changed, so reloading a long conversation
+  // (after every reply, on reattach, on focus) does not re-parse every message's Markdown.
+  function msgSig(m, approvalsByCall) {
+    var aps = (m.tool_calls || []).map(function (tc) { var a = approvalsByCall[tc.id]; return a ? a.id + a.status : ''; }).join(',');
+    return [I18N.state.code, m.status, (m.content || '').length, (m.tool_calls || []).length, aps, (m.meta || {}).model || '', (m.meta || {}).error || ''].join('|');
+  }
+  function renderConversation(force) {
     renderHeader();
     renderAttached();
+    renderTodos();
     var box = $('messages');
-    box.textContent = '';
+    streamCache = {};
     if (!state.conv || state.conv.messages.length === 0) {
+      box.textContent = '';
       var w = el('div', { class: 'welcome' }, [el('h1', { text: t('chat.welcome_title') }), el('p', { class: 'muted', text: t('chat.welcome_body') })]);
       if (state.models.length === 0) w.appendChild(el('p', { class: 'banner warn', text: t('chat.no_models') }));
       box.appendChild(w);
       return;
     }
-    var approvalsByCall = {};
-    (state.conv.approvals || []).forEach(function (a) { approvalsByCall[a.tool_call_id] = a; });
-    state.conv.messages.forEach(function (m) { box.appendChild(renderMessage(m, approvalsByCall)); });
+    var approvalsByCall = approvalMap();
+    var old = {};
+    if (!force && box.getAttribute('data-conv') === state.conv.id) {
+      box.querySelectorAll(':scope > .msg[data-id]').forEach(function (n) { old[n.getAttribute('data-id')] = n; });
+    }
+    var frag = document.createDocumentFragment();
+    state.conv.messages.forEach(function (m) {
+      var sig = msgSig(m, approvalsByCall);
+      var n = old[m.id];
+      if (!n || n.getAttribute('data-sig') !== sig || m.status === 'streaming') { n = renderMessage(m, approvalsByCall); n.setAttribute('data-sig', sig); }
+      frag.appendChild(n);
+    });
+    box.textContent = '';
+    box.appendChild(frag);
+    box.setAttribute('data-conv', state.conv.id);
+    stats.fullRenders++;
     scrollBottom(true);
   }
   function scrollBottom(force) {
@@ -292,9 +316,16 @@
   function renderApproval(ap) {
     var card = el('div', { class: 'approval ' + ap.status, 'data-approval': ap.id });
     var args = ap.arguments || {};
-    if (ap.kind === 'mcp') {
-      card.appendChild(el('div', { class: 'approval-title', text: t('approval.mcp_title', { name: ap.tool_name }) }));
-      card.appendChild(el('pre', { text: JSON.stringify(args, null, 2) }));
+    if (ap.kind === 'mcp' || ap.kind === 'tool') {
+      card.appendChild(el('div', { class: 'approval-title', text: t(ap.kind === 'mcp' ? 'approval.mcp_title' : 'approval.tool_title', { name: ap.tool_name }) }));
+      if (ap.reason && ap.reason !== 'ask') card.appendChild(el('div', { class: 'approval-reason', text: t('approval.reason_' + ap.reason, { name: args.name || '', method: args.method || '' }) }));
+      if (ap.tool_name === 'file_write' && typeof args.content === 'string') {
+        var rest = Object.assign({}, args); delete rest.content;
+        card.appendChild(el('pre', { text: JSON.stringify(rest, null, 2) }));
+        card.appendChild(el('pre', { class: 'approval-content', text: args.content.slice(0, 20000) }));
+      } else if (ap.tool_name === 'run_python' && typeof args.code === 'string') {
+        card.appendChild(el('pre', { class: 'approval-content', text: args.code.slice(0, 20000) }));
+      } else card.appendChild(el('pre', { text: JSON.stringify(args, null, 2) }));
     } else if (ap.kind === 'memory_save') {
       card.appendChild(el('div', { class: 'approval-title', text: t('approval.memory_save_title') }));
       if (ap.status === 'pending') card.appendChild(el('textarea', { class: 'approval-edit', rows: '2', maxlength: '2000', text: args.content || '' }));
@@ -304,14 +335,16 @@
     }
     if (ap.status === 'pending') {
       var row = el('div', { class: 'actions left' });
-      row.appendChild(el('button', { class: 'primary', text: t(ap.kind === 'mcp' ? 'approval.approve' : 'approval.confirm'), onclick: function () { decide(ap, true, card); } }));
-      row.appendChild(el('button', { class: 'ghost', text: t(ap.kind === 'mcp' ? 'approval.deny' : 'approval.dismiss'), onclick: function () { decide(ap, false, card); } }));
+      var gate = isGate(ap);
+      row.appendChild(el('button', { class: 'primary', text: t(gate ? 'approval.approve' : 'approval.confirm'), onclick: function () { decide(ap, true, card); } }));
+      row.appendChild(el('button', { class: 'ghost', text: t(gate ? 'approval.deny' : 'approval.dismiss'), onclick: function () { decide(ap, false, card); } }));
       card.appendChild(row);
     } else {
       card.appendChild(el('div', { class: 'approval-status', text: t('approval.status_' + ap.status) }));
     }
     return card;
   }
+  function isGate(ap) { return ap.kind === 'mcp' || ap.kind === 'tool'; }
   async function decide(ap, approve, card) {
     var body = { approve: approve };
     var ta = card.querySelector('.approval-edit');
@@ -320,7 +353,7 @@
     try {
       var r = await api('POST', '/api/approvals/' + ap.id, body);
       ap.status = r.status;
-      if (approve && ap.kind !== 'mcp') toast(t(ap.kind === 'memory_save' ? 'memory.saved' : 'memory.deleted'), 'ok');
+      if (approve && !isGate(ap)) toast(t(ap.kind === 'memory_save' ? 'memory.saved' : 'memory.deleted'), 'ok');
       if (r.resumed && r.generation_id) { attach(r.generation_id); setBusy('running', r.generation_id); }
       card.replaceWith(renderApproval(ap));
       if (!r.resumed) await reloadConversation();
@@ -368,7 +401,7 @@
       renderConversation();
     });
     on('message', function (d) { upsertMessage(d.message); });
-    on('message_end', function (d) { upsertMessage(d.message); });
+    on('message_end', function (d) { delete streamQueue[d.message.id]; upsertMessage(d.message); });
     on('delta', function (d) {
       var m = findMessage(d.message_id);
       if (!m) return;
@@ -376,8 +409,11 @@
       if (d.pos === u16(cur)) m.content = cur + d.text;
       else if (d.pos < u16(cur) && d.pos + u16(d.text) > u16(cur)) m.content = cur + d.text.slice(u16(cur) - d.pos);
       else return;
-      rerenderMessage(m);
+      stats.deltas++;
+      scheduleStream(m.id);
     });
+    on('todos', function (d) { if (state.conv) { state.conv.todos = d.todos; renderTodos(); } });
+    on('files_changed', function () { filesChanged(); });
     on('approval', function (d) { state.conv.approvals.push(d.approval); var m = findMessage(d.approval.message_id); if (m) rerenderMessage(m); });
     on('tool_running', function (d) { toast(t('tool.running', { name: d.name }), 'info'); });
     on('status', function (d) { setBusy(d.status, gid); });
@@ -400,16 +436,74 @@
       state.conv.messages.push(msg);
       var box = $('messages');
       if (box.querySelector('.welcome')) { renderConversation(); return; }
-      box.appendChild(renderMessage(msg, approvalMap()));
+      var fresh = renderMessage(msg, approvalMap());
+      if (msg.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(msg, approvalMap()));
+      box.appendChild(fresh);
       scrollBottom(false);
     }
   }
   function approvalMap() { var m = {}; (state.conv.approvals || []).forEach(function (a) { m[a.tool_call_id] = a; }); return m; }
   function rerenderMessage(m) {
+    delete streamQueue[m.id]; delete streamCache[m.id];
     var node = $('messages').querySelector('.msg[data-id="' + m.id + '"]');
     var fresh = renderMessage(m, approvalMap());
+    if (m.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(m, approvalMap()));
     if (node) node.replaceWith(fresh); else $('messages').appendChild(fresh);
     scrollBottom(false);
+  }
+
+  // ------------------------------------------------------------------ streaming renderer
+  // Deltas only mark a message dirty; one animation frame renders every dirty message at most
+  // once. While streaming, only the message's text is touched: the finished blocks (up to the
+  // last blank line outside a code fence) are converted to HTML once and appended, and only the
+  // unfinished tail is re-rendered each frame, so a long reply costs O(tail) per frame instead
+  // of re-parsing the whole Markdown (and rebuilding the whole message) for every token.
+  var streamQueue = {}, streamCache = {}, streamFrame = 0;
+  var stats = { deltas: 0, frames: 0, streamRenders: 0, fullRenders: 0, mdChars: 0 };
+  window.__lanternkeepStats = stats;
+  function scheduleStream(id) {
+    streamQueue[id] = true;
+    if (!streamFrame) streamFrame = requestAnimationFrame(flushStream);
+  }
+  function flushStream() {
+    streamFrame = 0; stats.frames++;
+    var ids = Object.keys(streamQueue); streamQueue = {};
+    ids.forEach(function (id) { var m = findMessage(+id); if (m) renderStreaming(m); });
+    scrollBottom(false);
+  }
+  function advanceStable(c, src) {
+    // scan complete lines from c.scan; c.cut = end of the last blank line outside a fence
+    var nl;
+    while ((nl = src.indexOf('\n', c.scan)) >= 0) {
+      var line = src.slice(c.scan, nl);
+      var fm = line.match(/^\s*(```|~~~)/);
+      if (fm) { if (!c.fence) c.fence = fm[1]; else if (fm[1] === c.fence && /^\s*(```|~~~)\s*$/.test(line)) c.fence = null; }
+      else if (!c.fence && /^\s*$/.test(line)) c.cut = nl + 1;
+      c.scan = nl + 1;
+    }
+  }
+  function renderStreaming(m) {
+    var node = $('messages').querySelector('.msg[data-id="' + m.id + '"]');
+    var body = node && node.querySelector(':scope > .bubble.md');
+    if (!body) { rerenderMessage(m); return; }
+    var src = m.content || '';
+    var c = streamCache[m.id];
+    if (!c || c.body !== body || src.length < c.scan) {
+      body.textContent = '';
+      c = streamCache[m.id] = { body: body, scan: 0, cut: 0, done: 0, fence: null,
+        stable: body.appendChild(el('div', { class: 'md-part' })), tail: body.appendChild(el('div', { class: 'md-part' })) };
+    }
+    advanceStable(c, src);
+    if (c.cut > c.done) {
+      var chunk = src.slice(c.done, c.cut);
+      c.stable.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
+      stats.mdChars += chunk.length;
+      c.done = c.cut;
+    }
+    var tail = src.slice(c.done);
+    c.tail.innerHTML = renderMarkdown(tail);
+    stats.mdChars += tail.length;
+    stats.streamRenders++;
   }
   async function stop() {
     if (!state.genId) return;
@@ -493,6 +587,8 @@
       else if (tab === 'mcp') await renderMcp();
       else if (tab === 'memory') await renderMemory();
       else if (tab === 'files') await renderFiles();
+      else if (tab === 'tools') await renderTools();
+      else if (tab === 'tasks') await renderTasks();
     } catch (e) { fail(e); }
   }
   function fillGeneral() {
@@ -504,6 +600,7 @@
     $('s-system').value = s.global_system_prompt || '';
     $('s-temp').value = s.temperature; $('s-maxtok').value = s.max_tokens;
     $('s-rounds').value = s.max_tool_rounds; $('s-memcap').value = s.memory_inject_chars;
+    $('s-theme').value = themePref();
   }
   async function saveGeneral() {
     try {
@@ -708,7 +805,7 @@
   // memory
   async function renderMemory() {
     var list = await api('GET', '/api/memories');
-    var pending = (await api('GET', '/api/approvals')).filter(function (a) { return a.kind !== 'mcp'; });
+    var pending = (await api('GET', '/api/approvals')).filter(function (a) { return !isGate(a); });
     var pbox = $('memory-pending'); pbox.textContent = '';
     if (pending.length) pbox.appendChild(el('h4', { text: t('memory.pending') }));
     pending.forEach(function (a) { pbox.appendChild(renderApproval(a)); });
@@ -868,6 +965,7 @@
   }
 
   // projects
+  var projectPermGetter = null;
   async function openProjectDialog(p) {
     try { await Promise.all([loadSkills(), loadModels(), loadProjects()]); } catch (e) { fail(e); return; }
     if (p) p = projectById(p.id) || p;
@@ -890,7 +988,11 @@
     });
     syncSkillMode();
     show($('pj-delete'), !!p);
-    await renderProjectFiles(p);
+    try { await loadCatalog(); } catch (e) { fail(e); return; }
+    projectPermGetter = buildPermEditor($('pj-perm-box'), p ? p.tool_permissions : {}, true);
+    $('pj-unattended').value = (p && p.unattended_approval) || 'deny';
+    $('pj-perm-details').open = false;
+    await Promise.all([renderProjectFiles(p), renderProjectTasks(p)]);
     $('project-dialog').showModal();
     $('pj-name').focus();
   }
@@ -937,7 +1039,8 @@
     $('pj-skill-list').querySelectorAll('input[data-skill]').forEach(function (cb) { if (cb.checked) skillIds.push(cb.getAttribute('data-skill')); });
     var body = {
       name: $('pj-name').value.trim(), instructions: $('pj-instructions').value, model: $('pj-model').value,
-      use_global_files: $('pj-global').checked, skill_mode: $('pj-skills-custom').checked ? 'custom' : 'inherit', skill_ids: skillIds
+      use_global_files: $('pj-global').checked, skill_mode: $('pj-skills-custom').checked ? 'custom' : 'inherit', skill_ids: skillIds,
+      tool_permissions: projectPermGetter ? projectPermGetter() : {}, unattended_approval: $('pj-unattended').value
     };
     try {
       var p = id ? await api('PATCH', '/api/projects/' + id, body) : await api('POST', '/api/projects', body);
@@ -1003,6 +1106,284 @@
     input.addEventListener('lanternkeep:cleared', update);
   }
 
+  // ------------------------------------------------------------------ task list (todo_write)
+  function renderTodos() {
+    var bar = $('todo-bar');
+    var items = (state.conv && state.conv.todos) || [];
+    bar.textContent = '';
+    show(bar, items.length > 0);
+    if (!items.length) return;
+    var done = items.filter(function (i) { return i.status === 'done'; }).length;
+    var det = el('details', { class: 'todo-details' });
+    if (state.todoOpen) det.open = true;
+    det.addEventListener('toggle', function () { state.todoOpen = det.open; });
+    det.appendChild(el('summary', { text: t('todos.title', { done: done, total: items.length }) }));
+    var ul = el('ul', { class: 'todo-list' });
+    items.forEach(function (i) {
+      ul.appendChild(el('li', { class: 'todo ' + i.status }, [
+        el('span', { class: 'todo-mark', title: t('todos.status_' + i.status), 'aria-label': t('todos.status_' + i.status), text: i.status === 'done' ? '\u2713' : (i.status === 'in_progress' ? '\u25B6' : '\u25CB') }),
+        el('span', { text: i.content })
+      ]));
+    });
+    det.appendChild(ul);
+    bar.appendChild(det);
+  }
+  function filesChanged() {
+    if ($('settings-dialog').open && currentTab === 'files') renderFiles().catch(fail);
+    if ($('project-dialog').open && $('pj-id').value) renderProjectFiles(projectById($('pj-id').value)).catch(fail);
+  }
+
+  // ------------------------------------------------------------------ theme
+  var THEMES = ['system', 'light', 'dark'];
+  function themePref() { return window.LanternkeepTheme ? window.LanternkeepTheme.get() : THEMES[0]; }
+  function renderThemeButton() {
+    var b = $('theme-btn');
+    var p = themePref();
+    b.textContent = p === THEMES[1] ? '\u2600' : (p === THEMES[2] ? '\u263E' : '\u25D0');
+    var label = t('theme.toggle', { mode: t('theme.' + p) });
+    b.title = label; b.setAttribute('aria-label', label);
+    if ($('s-theme')) $('s-theme').value = p;
+  }
+  function setTheme(p, save) {
+    if (window.LanternkeepTheme) window.LanternkeepTheme.set(p);
+    renderThemeButton();
+    if (save) api('PATCH', '/api/settings', { ui_theme: p }).then(function (s) { state.settings = s; }).catch(function () { /* offline: kept locally */ });
+  }
+  function cycleTheme() { setTheme(THEMES[(THEMES.indexOf(themePref()) + 1) % THEMES.length], true); }
+
+  // ------------------------------------------------------------------ tool permissions
+  var catalog = null;
+  var GROUPS = ['files', 'web', 'code', 'utility', 'memory', 'skills'];
+  async function loadCatalog() { catalog = await api('GET', '/api/tools'); return catalog; }
+  function emptyPerm(p) {
+    p = p || {};
+    return { tools: Object.assign({}, p.tools || {}), mcp_servers: Object.assign({}, p.mcp_servers || {}),
+      mcp_tools: JSON.parse(JSON.stringify(p.mcp_tools || {})) };
+  }
+  function modeName(mode) { return t('perm.mode_' + mode); }
+  function permSelect(options, selected, label, onChange) {
+    var sel = el('select', { class: 'perm-select' });
+    options.forEach(function (o) {
+      var opt = el('option', { value: o, text: label(o) });
+      if (o === selected) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.addEventListener('change', function () { onChange(sel.value); });
+    return sel;
+  }
+  // Built-in tools show a short localized description; the model-facing one is the fallback.
+  function toolDesc(tl) { var k = 'tooldesc.' + tl.name, v = t(k); return v === k ? (tl.description || '') : v; }
+  // project=true: every select has "inherit" first; global: built-ins start at their default, MCP servers at "ask".
+  function buildPermEditor(box, permIn, project) {
+    var perm = emptyPerm(permIn);
+    var glob = (catalog && catalog.permissions) || {};
+    box.textContent = '';
+    GROUPS.forEach(function (g) {
+      var tools = catalog.builtin.filter(function (x) { return x.group === g; });
+      if (!tools.length) return;
+      box.appendChild(el('h4', { class: 'perm-group', text: t('perm.group_' + g) }));
+      tools.forEach(function (tl) {
+        var globalMode = (glob.tools || {})[tl.name] || tl.default;
+        var opts = project ? ['inherit'].concat(tl.modes) : tl.modes;
+        var cur = project ? (perm.tools[tl.name] || 'inherit') : (perm.tools[tl.name] || tl.default);
+        var sel = permSelect(opts, cur, function (o) {
+          if (o === 'inherit') return t('perm.inherit', { mode: modeName(globalMode) });
+          return o === tl.default && !project ? t('perm.default_mark', { mode: modeName(o) }) : modeName(o);
+        }, function (v) {
+          if (v === 'inherit' || (!project && v === tl.default)) delete perm.tools[tl.name]; else perm.tools[tl.name] = v;
+        });
+        sel.setAttribute('aria-label', tl.name);
+        var info = el('div', { class: 'grow' }, [el('code', { class: 'tool-name', text: tl.name }), el('div', { class: 'muted small tool-desc', text: toolDesc(tl) })]);
+        if (tl.modes.indexOf('auto') >= 0) info.appendChild(el('div', { class: 'small perm-hint', text: t('perm.auto_hint_' + tl.name) }));
+        if (tl.unavailable) info.appendChild(el('div', { class: 'small warn-text', text: t('perm.unavailable_' + tl.unavailable) }));
+        box.appendChild(el('div', { class: 'perm-row' }, [info, sel]));
+      });
+    });
+    box.appendChild(el('h4', { class: 'perm-group', text: t('perm.group_mcp') }));
+    if (!catalog.mcp.length) box.appendChild(el('p', { class: 'muted small', text: t('perm.no_mcp') }));
+    catalog.mcp.forEach(function (srv) {
+      var card = el('div', { class: 'card perm-server' });
+      var gServer = (glob.mcp_servers || {})[srv.id] || 'ask';
+      var sOpts = project ? ['inherit', 'allow', 'ask', 'off'] : ['allow', 'ask', 'off'];
+      var sCur = project ? (perm.mcp_servers[srv.id] || 'inherit') : (perm.mcp_servers[srv.id] || 'ask');
+      var sSel = permSelect(sOpts, sCur, function (o) {
+        if (o === 'inherit') return t('perm.inherit', { mode: modeName(gServer) });
+        return o === 'ask' && !project ? t('perm.default_mark', { mode: modeName(o) }) : modeName(o);
+      }, function (v) {
+        if (v === 'inherit' || (!project && v === 'ask')) delete perm.mcp_servers[srv.id]; else perm.mcp_servers[srv.id] = v;
+      });
+      sSel.setAttribute('aria-label', srv.name);
+      card.appendChild(el('div', { class: 'perm-row head' }, [
+        el('div', { class: 'grow' }, [el('strong', { text: srv.name }), srv.enabled ? null : el('span', { class: 'badge', text: t('perm.server_disabled') }),
+          el('div', { class: 'muted small', text: t('perm.server_default') })]),
+        sSel
+      ]));
+      if (!srv.tools.length) card.appendChild(el('p', { class: 'muted small', text: t('perm.server_no_tools') }));
+      srv.tools.forEach(function (tl) {
+        var cur = ((perm.mcp_tools[srv.id] || {})[tl.name]) || 'inherit';
+        var sel = permSelect(['inherit', 'allow', 'ask', 'off'], cur, function (o) {
+          return o === 'inherit' ? t('perm.inherit_server') : modeName(o);
+        }, function (v) {
+          var m = perm.mcp_tools[srv.id] = perm.mcp_tools[srv.id] || {};
+          if (v === 'inherit') delete m[tl.name]; else m[tl.name] = v;
+          if (!Object.keys(m).length) delete perm.mcp_tools[srv.id];
+        });
+        sel.setAttribute('aria-label', tl.exposed);
+        card.appendChild(el('div', { class: 'perm-row' }, [
+          el('div', { class: 'grow' }, [el('code', { class: 'tool-name', text: tl.exposed }), el('div', { class: 'muted small tool-desc', text: tl.description })]),
+          sel
+        ]));
+      });
+      box.appendChild(card);
+    });
+    return function () { return perm; };
+  }
+  var globalPermGetter = null;
+  async function renderTools() {
+    await Promise.all([loadCatalog(), loadSettings()]);
+    globalPermGetter = buildPermEditor($('perm-global'), catalog.permissions, false);
+    $('s-unattended').value = catalog.unattended_approval || 'deny';
+    $('s-py-timeout').value = state.settings.run_python_timeout;
+    $('s-py-mem').value = state.settings.run_python_memory_mb;
+  }
+  async function saveTools() {
+    try {
+      state.settings = await api('PATCH', '/api/settings', {
+        tool_permissions: globalPermGetter ? globalPermGetter() : {}, unattended_approval: $('s-unattended').value,
+        run_python_timeout: parseInt($('s-py-timeout').value || '30', 10), run_python_memory_mb: parseInt($('s-py-mem').value || '256', 10)
+      });
+      toast(t('common.saved'), 'ok');
+      await renderTools();
+    } catch (e) { fail(e); }
+  }
+
+  // ------------------------------------------------------------------ scheduled tasks
+  var TASK_TYPES = ['interval', 'daily', 'cron'];
+  function localTz() { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { return 'UTC'; } }
+  function describeSchedule(tk) {
+    var sc = tk.schedule || {};
+    if (sc.type === 'interval') return t('tasks.every_minutes', { n: sc.minutes });
+    if (sc.type === 'daily') return t('tasks.daily_at', { time: sc.time, tz: tk.timezone });
+    return t('tasks.cron_desc', { expr: sc.expr, tz: tk.timezone });
+  }
+  function taskStatus(st) { return st ? t('tasks.status_' + st) : t('tasks.never_run'); }
+  async function renderTasks() {
+    await Promise.all([loadProjects(), loadModels()]);
+    var filter = $('task-filter');
+    var prev = filter.value || state.taskFilter || '';
+    filter.textContent = '';
+    filter.appendChild(el('option', { value: '', text: t('tasks.filter_all') }));
+    state.projects.forEach(function (p) { var o = el('option', { value: p.id, text: p.name }); if (p.id === prev) o.selected = true; filter.appendChild(o); });
+    state.taskFilter = filter.value;
+    var list = await api('GET', '/api/tasks' + (filter.value ? '?project=' + encodeURIComponent(filter.value) : ''));
+    var box = $('task-list'); box.textContent = '';
+    if (!list.length) box.appendChild(el('p', { class: 'muted small', text: t('tasks.empty') }));
+    list.forEach(function (tk) {
+      var p = projectById(tk.project_id);
+      var card = el('div', { class: 'card task-card' + (tk.enabled ? '' : ' off') });
+      var toggle = el('input', { type: 'checkbox' }); toggle.checked = tk.enabled;
+      toggle.addEventListener('change', async function () {
+        try { await api('PATCH', '/api/tasks/' + tk.id, { enabled: toggle.checked }); renderTasks(); } catch (e) { fail(e); toggle.checked = !toggle.checked; }
+      });
+      card.appendChild(el('div', { class: 'card-head' }, [
+        el('span', { class: 'row tight' }, [el('strong', { text: tk.name }), el('span', { class: 'badge', text: p ? p.name : t('tasks.no_project') })]),
+        el('label', { class: 'check small' }, [toggle, el('span', { text: t('tasks.enabled') })])
+      ]));
+      card.appendChild(el('div', { class: 'small' }, [document.createTextNode(describeSchedule(tk))]));
+      card.appendChild(el('div', { class: 'muted small' }, [document.createTextNode(
+        t('tasks.next_run', { time: tk.next_run_at && tk.enabled ? fmtDate(tk.next_run_at) : t('tasks.none') }) + ' \u00b7 ' +
+        t('tasks.last_status', { status: taskStatus(tk.last_status) }) + (tk.last_run_at ? ' \u00b7 ' + fmtDate(tk.last_run_at) : ''))]));
+      if (tk.last_error) card.appendChild(el('div', { class: 'error small', text: t('err.' + tk.last_error) }));
+      var hist = el('details', { class: 'task-history' }, [el('summary', { text: t('tasks.history') })]);
+      hist.addEventListener('toggle', async function () {
+        if (!hist.open || hist.getAttribute('data-loaded')) return;
+        hist.setAttribute('data-loaded', '1');
+        try {
+          var runs = await api('GET', '/api/tasks/' + tk.id + '/runs');
+          if (!runs.length) hist.appendChild(el('div', { class: 'muted small', text: t('tasks.no_runs') }));
+          runs.forEach(function (r) {
+            hist.appendChild(el('div', { class: 'small run-row' }, [
+              el('span', { class: 'run-status ' + r.status, text: taskStatus(r.status) }),
+              document.createTextNode(' \u00b7 ' + fmtDate(r.started_at) + ' \u00b7 ' + t('tasks.trigger_' + r.trigger) + (r.error ? ' \u00b7 ' + t('err.' + r.error) : ''))
+            ]));
+          });
+        } catch (e) { fail(e); }
+      });
+      card.appendChild(hist);
+      var row = el('div', { class: 'actions left' });
+      row.appendChild(el('button', { class: 'primary small', text: t('tasks.run_now'), onclick: async function () {
+        try { await api('POST', '/api/tasks/' + tk.id + '/run'); toast(t('tasks.started'), 'ok'); await loadConvs(); renderTasks(); } catch (e) { fail(e); }
+      } }));
+      if (tk.conversation_id) row.appendChild(el('button', { class: 'ghost small', text: t('tasks.open_chat'), onclick: function () { $('settings-dialog').close(); openConversation(tk.conversation_id); } }));
+      row.appendChild(el('button', { class: 'ghost small', text: t('common.edit'), onclick: function () { editTask(tk); } }));
+      row.appendChild(el('button', { class: 'danger small', text: t('common.delete'), onclick: async function () {
+        if (!confirm(t('tasks.delete_confirm', { name: tk.name }))) return;
+        try { await api('DELETE', '/api/tasks/' + tk.id); renderTasks(); } catch (e) { fail(e); }
+      } }));
+      card.appendChild(row);
+      box.appendChild(card);
+    });
+    fillTaskFormSelects();
+  }
+  function fillTaskFormSelects() {
+    var keepP = $('tk-project').value || state.taskFilter || '';
+    projectOptions($('tk-project'), keepP, 'tasks.no_project');
+    modelOptions($('tk-model'), $('tk-model').value, 'tasks.model_default', 'chat');
+    if (!$('tk-tz').value) $('tk-tz').value = localTz();
+    syncTaskType();
+  }
+  function syncTaskType() {
+    var tp = $('tk-type').value;
+    document.querySelectorAll('.tk-field').forEach(function (f) { show(f, f.getAttribute('data-for') === tp); });
+  }
+  function resetTaskForm() {
+    $('task-form').reset(); $('tk-id').value = ''; $('tk-tz').value = localTz(); $('tk-enabled').checked = true;
+    $('tk-heading').textContent = t('tasks.add'); show($('tk-cancel'), false); fillTaskFormSelects();
+  }
+  function editTask(tk) {
+    $('tk-id').value = tk.id; $('tk-name').value = tk.name; $('tk-prompt').value = tk.prompt;
+    projectOptions($('tk-project'), tk.project_id || '', 'tasks.no_project');
+    modelOptions($('tk-model'), tk.model || '', 'tasks.model_default', 'chat');
+    var sc = tk.schedule || {};
+    $('tk-type').value = sc.type || TASK_TYPES[0];
+    $('tk-minutes').value = sc.minutes || 60; $('tk-time').value = sc.time || ''; $('tk-cron').value = sc.expr || '';
+    $('tk-tz').value = tk.timezone || 'UTC'; $('tk-enabled').checked = tk.enabled;
+    $('tk-heading').textContent = t('tasks.edit'); show($('tk-cancel'), true); syncTaskType();
+    $('tk-name').focus();
+  }
+  async function submitTask(ev) {
+    ev.preventDefault();
+    var tp = $('tk-type').value;
+    var sched = { type: tp };
+    if (tp === TASK_TYPES[0]) sched.minutes = parseInt($('tk-minutes').value || '0', 10);
+    else if (tp === TASK_TYPES[1]) sched.time = $('tk-time').value;
+    else sched.expr = $('tk-cron').value.trim();
+    var body = { name: $('tk-name').value.trim(), prompt: $('tk-prompt').value, project_id: $('tk-project').value || null,
+      schedule: sched, timezone: $('tk-tz').value.trim() || 'UTC', model: $('tk-model').value, enabled: $('tk-enabled').checked };
+    var id = $('tk-id').value;
+    try {
+      if (id) await api('PATCH', '/api/tasks/' + id, body); else await api('POST', '/api/tasks', body);
+      toast(t('common.saved'), 'ok'); resetTaskForm(); renderTasks();
+    } catch (e) { fail(e); }
+  }
+  async function renderProjectTasks(p) {
+    var ul = $('pj-task-list'); ul.textContent = '';
+    if (!p) { ul.appendChild(el('li', { class: 'muted small', text: t('projects.tasks_after_create') })); return; }
+    var list = await api('GET', '/api/tasks?project=' + encodeURIComponent(p.id));
+    if (!list.length) ul.appendChild(el('li', { class: 'muted small', text: t('tasks.empty') }));
+    list.forEach(function (tk) {
+      ul.appendChild(el('li', { class: 'item' }, [
+        el('div', { class: 'grow' }, [el('span', { text: tk.name }), el('span', { class: 'muted small', text: ' \u00b7 ' + describeSchedule(tk) + ' \u00b7 ' + taskStatus(tk.last_status) })])
+      ]));
+    });
+  }
+  function manageProjectTasks() {
+    state.taskFilter = $('pj-id').value || '';
+    $('task-filter').value = state.taskFilter;
+    $('project-dialog').close();
+    openSettings('tasks');
+  }
+
   // ------------------------------------------------------------------ wiring
   function bindUI() {
     $('composer').addEventListener('submit', send);
@@ -1042,6 +1423,14 @@
     $('mcp-form').addEventListener('submit', submitMcp);
     $('memory-form').addEventListener('submit', submitMemory);
     $('upload-form').addEventListener('submit', submitUpload);
+    $('s-tools-save').addEventListener('click', saveTools);
+    $('task-form').addEventListener('submit', submitTask);
+    $('tk-cancel').addEventListener('click', resetTaskForm);
+    $('tk-type').addEventListener('change', syncTaskType);
+    $('task-filter').addEventListener('change', function () { state.taskFilter = $('task-filter').value; renderTasks().catch(fail); });
+    $('pj-tasks-manage').addEventListener('click', manageProjectTasks);
+    $('theme-btn').addEventListener('click', cycleTheme);
+    $('s-theme').addEventListener('change', function () { setTheme($('s-theme').value, true); });
     $('import-form').addEventListener('submit', submitImport);
     bindFilePicker('upload-input', 'upload-name');
     bindFilePicker('import-input', 'import-name');

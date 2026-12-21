@@ -8,24 +8,29 @@ Lanternkeep is a **self-hosted, single-user personal AI agent web app** written 
 
 - **Single-user login**: sign in with `APP_PASSWORD`, with login rate limiting, an HttpOnly + SameSite=Lax signed cookie, and an Origin check on every write request (CSRF protection).
 - **Model providers**: any OpenAI-compatible API (custom base URL, API key, model list fetched from `/models` or entered by hand). Manage them on the Settings page (keys are stored encrypted with AES-256-GCM; the browser only ever sees a masked key), or define read-only providers with environment variables. Each model can be tagged **chat / embedding / rerank**; untagged models are guessed from their name (shown with a dashed outline). The default chat, embedding, and rerank models are set separately; the last two are optional.
-- **Chat**: conversations live on the server (list, rename, delete with confirmation, title search). Replies stream over SSE; generation runs as a server-side background job written to the database, so closing or reloading the page never loses a reply, and reopening it resumes a stream in progress. Supports stop, global and per-conversation system prompts, temperature, and max output tokens.
-- **Agent tool loop** (OpenAI tools format, configurable round limit):
-  - `knowledge_search`: hybrid search (Postgres full-text search + substring / pg_trgm keyword matching + optional vector cosine similarity). Vectors are stored as `real[]` and scored in SQL, so **pgvector is not required**. CJK queries match too.
-    When a rerank model is set, hybrid search gathers candidate chunks first and then calls `/rerank`; if reranking fails, the hybrid order is used.
-  - `web_search` (Jina, Tavily, Serper, LangSearch, self-hosted SearXNG, or key-free DuckDuckGo; see "Web search providers") and `web_fetch` (fetches and converts to plain text directly or via Jina Reader; size-capped, blocks private/internal IPs, re-checked on every redirect).
-  - `memory_save` / `memory_list` / `memory_delete`: the model can only **propose** a memory; nothing is written until you confirm it in the UI. Confirmed memories are injected into the system prompt (with a length cap).
-  - **MCP**: add remote MCP servers (Streamable HTTP, plus legacy SSE; optional Bearer token, stored encrypted). Tools are exposed to the model as `mcp__<server>__<tool>`. **Every MCP tool call must be approved or denied in the UI** (arguments are shown); a denial is returned to the model as the tool result. Pending approvals are stored in the database and survive a page reload or a server restart.
-  - `load_skill`: loads a skill's full content (see "Skills").
-- **Skills**: the same idea as Claude / Agent Skills. Each skill has a name, a short description, and Markdown content (SKILL.md format, front matter allowed). Only an **index** of enabled skills (name + description) goes into the system prompt; the model reads the full text with `load_skill` when it needs it. Add, edit, enable/disable, delete, and import/export SKILL.md under Settings > Skills. Three built-in skills ship with the app (`web-research`, `knowledge-base-qa`, `summarize`); they are read-only but can be disabled or duplicated and edited. **Built-in skills and all built-in tool names, descriptions, and parameter descriptions are always English, whatever the UI language**; only UI text is translated.
-- **Projects**: group conversations into projects. Each project has a name, project instructions (added to the system prompt of every conversation in it), a default model, its own file scope (project conversations search the project's files, optionally the global files too), and an optional subset of skills. The sidebar lists projects and their conversations; conversations can be moved in or out of a project (Conversation settings), and conversations outside any project work as usual (searching global files only). Deleting a project shows a confirmation with how many conversations and files it holds and lets you choose: move conversations out of the project or delete them; keep files as global files or delete them (including from S3).
+- **Chat**: conversations live on the server (list, rename, delete with confirmation, title search). Replies stream over SSE; generation runs as a server-side background job written to the database, so closing or reloading the page never loses a reply, and reopening it resumes a stream in progress. Supports stop, global and per-conversation system prompts, temperature, and max output tokens. Long replies stay smooth: deltas waiting for a slow client are merged into one event, and the browser renders at most once per animation frame, re-rendering only the unfinished tail of the Markdown.
+- **Agent tool loop** (OpenAI tools format, configurable round limit, default 6). Each built-in tool has a permission mode (see "Tools and permissions"); the default is shown in brackets:
+  - Files: `knowledge_search` [Allow]: hybrid search (Postgres full-text search + substring / pg_trgm keyword matching + optional vector cosine similarity). Vectors are stored as `real[]` and scored in SQL, so **pgvector is not required**. CJK queries match too. When a rerank model is set, hybrid search gathers candidate chunks first and then calls `/rerank`; if reranking fails, the hybrid order is used. `file_list`, `file_read` (paged), `file_search` (grep-style, with line numbers) [Allow]; `file_write` [Allow safe, ask risky: creating a new file runs, overwriting or appending asks]; `file_edit` (exact string replacement), `file_delete`, `file_move` (rename, or move between the project and global files) [Ask]. Files the model writes are stored and indexed like uploads, in the conversation's scope.
+  - Web: `web_search` [Allow] (Jina, Tavily, Serper, LangSearch, self-hosted SearXNG, or key-free DuckDuckGo; see "Web search providers"); `web_fetch` [Allow] (fetches and converts to plain text directly or via Jina Reader; size-capped, SSRF-guarded); `http_request` [Allow safe, ask risky: GET and HEAD run, POST / PUT / PATCH / DELETE ask] sends any of those methods to a public URL with optional headers and a JSON or text body (request up to 1 MB, response body capped at 100 KB, timeout up to 60 s, SSRF-guarded).
+  - Code and calculation: `run_python` [Ask] runs Python 3 in a separate process (see "run_python limits"); `calculator` [Allow] evaluates arithmetic exactly (no `eval`).
+  - Utilities: `current_time` [Allow] (UTC, plus any IANA time zone), `conversation_search` [Allow] (past conversations in the chat's scope), `todo_write` / `todo_read` [Allow] (a per-conversation task list the user sees update live).
+  - Memory: `memory_save` / `memory_list` / `memory_delete` [Allow]: the model can only **propose** a memory or a deletion; nothing changes until you confirm it in the UI, whatever the mode. Confirmed memories are injected into the system prompt (with a length cap).
+  - Skills: `load_skill` [Allow] loads a skill's full content (see "Skills").
+  - **MCP**: add remote MCP servers (Streamable HTTP, plus legacy SSE; optional Bearer token, stored encrypted). Tools are exposed to the model as `mcp__<server>__<tool>`. MCP tools default to **Ask** per server; a server or a single tool can be set to Allow, Ask, or Off, globally or per project. When asked, the arguments are shown and you approve or deny; a denial is returned to the model as the tool result. Pending approvals are stored in the database and survive a page reload or a server restart.
+  - A tool set to Off is not offered to the model at all, and a call to it anyway is refused. Tools that cannot work (for example `web_search` with no search provider, or file tools without S3) are marked unavailable.
+- **Scheduled tasks**: send a prompt on a schedule (every N minutes, daily at a time, or a 5-field cron expression, in any IANA time zone) to a dedicated conversation, optionally inside a project. See "Scheduled tasks".
+- **Theme**: System (follows the OS), Light, or Dark, under Settings > General or the ☀ / ☾ button in the sidebar. Applied before first paint, so there is no flash.
+- **Skills**: the same idea as Claude / Agent Skills. Each skill has a name, a short description, and Markdown content (SKILL.md format, front matter allowed). Only an **index** of enabled skills (name + description) goes into the system prompt; the model reads the full text with `load_skill` when it needs it. Add, edit, enable/disable, delete, and import/export SKILL.md under Settings > Skills. Three built-in skills ship with the app (`web-research`, `knowledge-base-qa`, `summarize`); they are read-only but can be disabled or duplicated and edited. **Built-in skills, tool names, and the tool and parameter descriptions the model sees are always English, whatever the UI language**; the UI (including the short tool summaries in the permission settings) is translated.
+- **Projects**: group conversations into projects. Each project has a name, project instructions (added to the system prompt of every conversation in it), a default model, its own file scope (project conversations search the project's files, optionally the global files too), an optional subset of skills, its own tool permission overrides, its own unattended-approval policy, and its scheduled tasks. The sidebar lists projects and their conversations; conversations can be moved in or out of a project (Conversation settings), and conversations outside any project work as usual (searching global files only). Deleting a project shows a confirmation with how many conversations and files it holds and lets you choose: move conversations out of the project or delete them; keep files as global files or delete them (including from S3).
 - **Files / knowledge base**: uploaded through the server (multipart, up to `MAX_UPLOAD_MB`) and streamed to S3. The server extracts text (pypdf for PDF, python-docx for DOCX, UTF-8 for plain text and code); a scanned PDF with no text layer is marked "no text layer" and kept. Text is chunked into Postgres, and if an embedding model is set, vectors are generated in background batches (with backfill). List, download (presigned URL), delete (removes the S3 object and the index), or attach files to a conversation as context.
-- **Backup**: export all data (conversations, projects, skills, model tags, settings without secrets, memories, file metadata and chunks) as JSON (format version 2; version 1 backups still import; built-in skills are not imported as duplicates). Import merges and never overwrites or deletes existing data.
+- **Backup**: export all data (conversations, projects, skills, model tags, settings without secrets, memories, file metadata and chunks) as JSON (format version 3, which adds project tool permissions and unattended policy, conversation to-do lists, and scheduled tasks; version 1 and 2 backups still import; built-in skills are not imported as duplicates). Imported scheduled tasks keep their enabled state, and their next run is counted from the time of import. Import merges and never overwrites or deletes existing data.
 - **Health check**: `/healthz` (no login) returns `ok` and the database status.
 - **Multilingual UI**: English and 正體中文 built in. Languages come from locale files (see "Locales"), can be switched in the UI, and the choice is saved in the browser and in server settings; by default the language follows the browser's `Accept-Language`.
 
 ## Requirements
 
 - Python 3.11+ (tested on 3.12)
+- `tzdata` is installed from `requirements.txt` so scheduled-task time zones work in slim containers without system time-zone data.
 - An external PostgreSQL (for example Neon), 14 or newer recommended
 - Optional: S3-compatible object storage (Cloudflare R2, Backblaze B2, AWS S3, MinIO, …). **Chat works without S3**; only file features are disabled, with a clear notice.
 - Memory: about 65 MB idle. In a test with 40 conversations (in 5 projects), 30 skills, 21 uploaded files (including 2 MB of plain text), reranked search, web search, and an export, the peak was about 165 MB, so a 512 MB plan is plenty.
@@ -393,6 +398,28 @@ PROVIDER_2_MODELS=llama3.1:8b,nomic-embed-text
 
 Everything below is configured under Settings in the UI and stored in the database; no environment variables are involved.
 
+### Tools and permissions
+
+Settings > Tools & permissions sets a mode for every built-in tool and every MCP server and MCP tool:
+
+| Mode | What happens |
+|---|---|
+| Allow | Runs without asking. |
+| Allow safe, ask risky | Only `file_write` and `http_request`: the safe use runs (creating a new file; GET / HEAD), the risky use asks (overwrite / append; POST / PUT / PATCH / DELETE). |
+| Ask | The conversation pauses and shows the call with its arguments (and, for file changes, the new content) until you approve or deny it. |
+| Off | Not offered to the model; a call is refused. |
+
+- Defaults: `file_edit`, `file_delete`, `file_move`, and `run_python` are Ask; `file_write` and `http_request` are Allow safe, ask risky; MCP servers are Ask; everything else is Allow. Memory proposals always wait for your confirmation, whatever the mode.
+- **Per-project overrides**: project settings show the same list, each entry starting at "Use default (…)". A project can override any built-in tool, any MCP server, or a single MCP tool. Resolution: built-in tool: project → global → the tool's default. MCP tool: project tool → project server → global tool → global server → Ask.
+- **run_python limits**: wall-clock timeout (default 30 s, 5–300) and memory limit (default 256 MB, 64–4096), set on the same page. The code runs in a child process with a fresh temporary working directory (deleted afterwards), an environment built from scratch (no server secrets such as `DATABASE_URL` or API keys), CPU / file-size / open-file limits, and capped output; one run at a time per server. It can copy knowledge-base files in (`input_files`) and save files back (`output_files`). **This is resource isolation, not a security sandbox**: the code runs as the server's OS user and can use the network, which is why it defaults to Ask.
+
+### Scheduled tasks
+
+- Settings > Scheduled tasks (or "Manage scheduled tasks" in project settings): name, prompt, optional project, schedule (every N minutes, every day at HH:MM, or a 5-field cron expression `minute hour day-of-month month day-of-week`), IANA time zone, optional model, enabled. Run now, run history, and a link to the task's conversation are on each task card.
+- Each task has its own conversation (inside its project, if it has one) and uses the project's instructions, files, skills, and tool permissions.
+- The scheduler runs inside the server process. `next_run_at` lives in the database and due tasks are claimed with `FOR UPDATE SKIP LOCKED`, so schedules survive restarts and a slot never runs twice. A slot missed while the server was down runs once when it comes back.
+- **Unattended approval**: a scheduled run has nobody watching, so a call that would ask is handled by the project's policy (or the global one, for tasks outside projects): **Deny automatically and tell the model** (default; the call is recorded as auto-denied and the run continues without it) or **Pause and wait for my approval** (the request waits in the task's conversation until you decide).
+
 ### Model tags and reranking
 
 - Under Settings > Model providers, each model has three toggle tags: chat / embedding / rerank (multiple allowed). A dashed outline means the tag was guessed from the name (for example `embed` → embedding, `rerank` → rerank); pressing any tag pins it, and ↺ returns to the guess. Read-only env providers can be tagged too.
@@ -461,9 +488,11 @@ All UI text lives in `agent/locales/<code>.json`; no language is hard-coded. Eac
 - Every write request checks that `Origin` / `Referer` matches the site (CSRF protection); the cookie is HttpOnly and SameSite=Lax.
 - The frontend is fully self-contained (no CDN) with a strict same-origin Content-Security-Policy; Markdown goes through a built-in safe renderer that escapes HTML first and only allows http(s)/mailto links.
 - The SearXNG URL, like provider URLs, is set by you, so it may reach your private network; the model-controlled `web_fetch` always applies the blocks below.
-- `web_fetch` blocks private, loopback, link-local, and reserved addresses, re-checking on every redirect, and caps response size. (Limitation: a theoretical DNS-rebinding window remains between resolution and connection.)
+- `web_fetch` and `http_request` block private, loopback, link-local, and reserved addresses (IPv4 and IPv6), re-checking on every redirect, and cap response size; `http_request` drops the `Host`, `Content-Length`, `Transfer-Encoding`, and `Connection` request headers the model sets, never returns `Set-Cookie`, and turns 303 (and 301/302 for non-GET) into a GET without a body, as browsers do. (Limitation: a theoretical DNS-rebinding window remains between resolution and connection.)
 - Model provider and MCP server URLs are set by you and are **not** subject to the private-IP block (so a LAN Ollama or MCP server works).
-- Every MCP tool call needs your approval; memories are written only after you confirm them.
+- Tool permissions are enforced on the server, not just hidden in the UI: an Off tool is refused even if the model calls it, and an Ask call does not run until you approve it. MCP tools default to Ask. Memories are written only after you confirm them.
+- `run_python` is not a security sandbox (see "run_python limits"); keep it on Ask unless you trust every prompt and file the model may read, and never set it to Allow for unattended tasks you do not watch.
+- Scheduled tasks deny approval-needing calls by default, so an unattended run cannot do anything that would have asked you.
 - The app supports a **single user** only; do not share the login password.
 
 ## Local development and tests
@@ -484,14 +513,17 @@ requirements.txt       runtime dependencies
 agent/
   config.py            environment / .env
   db.py                connection pool and migrations
-  migrations/*.sql     numbered migrations
+  migrations/*.sql     numbered migrations (004: tool permissions, to-dos, scheduled tasks)
   i18n.py, locales/    pluggable locales
   auth.py              login, cookie, rate limit, CSRF
   crypto.py            AES-GCM
   settings_store.py    settings (with encrypted secrets)
   providers.py, llm.py OpenAI-compatible providers and client
-  chat.py              conversations and background generation (tool loop, approvals)
-  tools/               built-in tools (knowledge base, web search, memory, load_skill)
+  chat.py              conversations and background generation (tool loop, approvals, streaming)
+  permissions.py       Allow / Ask / Off resolution (global, project, MCP server, MCP tool)
+  scheduler.py         scheduled tasks (interval / daily / cron, time zones, unattended runs)
+  tools/               built-in tools: __init__ (registry, modes), kb.py (files), web.py (search, fetch,
+                       http_request), pyexec.py (run_python), calc.py (calculator)
   skills.py            skills (SKILL.md parsing, built-in sync)
   skills_builtin/      built-in skills (English)
   projects.py          projects
@@ -501,7 +533,7 @@ agent/
   netguard.py          SSRF protection
   backup.py            export / import
   web/                 FastAPI app and routes
-static/                frontend (HTML / CSS / vanilla JS)
+static/                frontend (HTML / CSS / vanilla JS; theme.js applies the theme before first paint)
 tests/                 pytest tests
 devtools/              development tools (not deployed)
 ```

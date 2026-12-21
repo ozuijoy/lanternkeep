@@ -69,3 +69,31 @@ async def guarded_get(
                     break
             return resp, bytes(body[:max_bytes]), current
     raise AppError("netguard.too_many_redirects", 400)
+
+
+async def guarded_request(
+    http: httpx.AsyncClient, method: str, url: str, headers: dict[str, str] | None = None,
+    content: bytes | None = None, max_bytes: int = 200_000, timeout: float = 20,
+) -> tuple[httpx.Response, bytes, str, bool]:
+    """Any-method request with the same SSRF guard as guarded_get on every redirect hop.
+    303 (and 301/302 for non-GET) switch to GET without a body, like browsers do.
+    Returns (resp, body, final_url, truncated)."""
+    current, method = url, method.upper()
+    for _ in range(MAX_REDIRECTS + 1):
+        await assert_public_url(current)
+        async with http.stream(method, current, headers=headers, content=content, timeout=timeout,
+                               follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                current = urljoin(current, resp.headers["location"])
+                if resp.status_code == 303 or (resp.status_code in (301, 302) and method not in ("GET", "HEAD")):
+                    method, content = "GET", None
+                continue
+            body = bytearray()
+            truncated = False
+            async for chunk in resp.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    truncated = True
+                    break
+            return resp, bytes(body[:max_bytes]), current, truncated
+    raise AppError("netguard.too_many_redirects", 400)

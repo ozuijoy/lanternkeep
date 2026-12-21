@@ -16,6 +16,7 @@ from .i18n import Locales
 from .mcp import MCPManager
 from .memories import MemoryStore
 from .projects import ProjectStore
+from .scheduler import Scheduler
 from .providers import ProviderStore
 from .settings_store import SettingsStore
 from .skills import SkillStore
@@ -48,6 +49,7 @@ class Services:
         self.conversations = ConversationStore(self)
         self.projects = ProjectStore(self)
         self.engine = Engine(self)
+        self.scheduler = Scheduler(self)
         self.db_ready = False
         self._bg: list[asyncio.Task[Any]] = []
 
@@ -70,6 +72,7 @@ class Services:
                 self.db_ready = True
                 log.info("database ready")
                 self._bg.append(asyncio.create_task(self.files.backfill_loop()))
+                self._bg.append(asyncio.create_task(self.scheduler.loop()))
                 self.files.wake()
                 return
             except asyncio.CancelledError:

@@ -25,7 +25,7 @@ def apply_events(content: dict[int, str], events: list[dict]) -> None:
 
 async def test_streaming_chat_persisted(client, llm, app_server):
     answer = "Hello! 你好，這是串流測試 🚀 with emoji."
-    llm["ctl"].push({"text": answer, "chunk": 4})
+    llm["ctl"].push({"text": answer, "chunk": 4, "delay": 0.01})
     cid = await new_conv(client)
     gid = await send(client, cid, "hi there")
     events = await read_sse(client, gid)

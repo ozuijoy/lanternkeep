@@ -596,6 +596,73 @@ async def delete_project(pid: str, request: Request, chats: str = "keep", files:
     return ok(**await S(request).projects.delete(pid, chats == "delete", files == "delete"))
 
 
+# ----------------------------------------------------------------- tools & permissions
+@router.get("/api/tools")
+async def tool_catalog(request: Request) -> dict[str, Any]:
+    """Every built-in tool (with its modes, default and availability) and every MCP server's tools,
+    plus the global permission map. Tool names and descriptions are never localized."""
+    from ..mcp import exposed_tool_name
+    from ..tools import TOOLS
+
+    svc = S(request)
+    search_ok = webtools.search_ready(*await search_config(svc))
+    builtins = []
+    for name, meta in TOOLS.items():
+        unavailable = None
+        if meta.get("needs_storage") and not svc.storage.enabled:
+            unavailable = "storage"
+        elif name == "web_search" and not search_ok:
+            unavailable = "search"
+        builtins.append({"name": name, "group": meta["group"], "description": meta["spec"]["description"],
+                         "modes": meta["modes"], "default": meta["default"], "unavailable": unavailable})
+    servers = []
+    for r in await svc.db.fetch("SELECT id, name, enabled, tools FROM mcp_servers ORDER BY created_at"):
+        servers.append({"id": r["id"], "name": r["name"], "enabled": r["enabled"], "tools": [
+            {"name": t["name"], "exposed": exposed_tool_name(r["name"], t["name"]),
+             "description": t.get("description") or ""} for t in (r["tools"] or []) if t.get("name")]})
+    return {"builtin": builtins, "mcp": servers,
+            "permissions": await svc.settings.get("tool_permissions") or {},
+            "unattended_approval": await svc.settings.get("unattended_approval")}
+
+
+# ----------------------------------------------------------------- scheduled tasks
+@router.get("/api/tasks")
+async def list_tasks(request: Request, project: str = "") -> list[dict[str, Any]]:
+    return await S(request).scheduler.list(project or None)
+
+
+@router.post("/api/tasks")
+async def create_task(request: Request) -> dict[str, Any]:
+    body = await _json(request)
+    if not isinstance(body, dict):
+        raise AppError("request.invalid", 400)
+    return await S(request).scheduler.create(body)
+
+
+@router.patch("/api/tasks/{tid}")
+async def update_task(tid: str, request: Request) -> dict[str, Any]:
+    body = await _json(request)
+    if not isinstance(body, dict):
+        raise AppError("request.invalid", 400)
+    return await S(request).scheduler.update(tid, body)
+
+
+@router.delete("/api/tasks/{tid}")
+async def delete_task(tid: str, request: Request) -> dict[str, Any]:
+    await S(request).scheduler.delete(tid)
+    return ok()
+
+
+@router.post("/api/tasks/{tid}/run")
+async def run_task_now(tid: str, request: Request) -> dict[str, Any]:
+    return await S(request).scheduler.run_now(tid)
+
+
+@router.get("/api/tasks/{tid}/runs")
+async def task_runs(tid: str, request: Request) -> list[dict[str, Any]]:
+    return await S(request).scheduler.runs(tid)
+
+
 # ----------------------------------------------------------------- backup
 @router.get("/api/backup/export")
 async def export_backup(request: Request, embeddings: bool = False) -> Response:

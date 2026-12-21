@@ -9,10 +9,14 @@ from psycopg.types.json import Jsonb
 
 from .db import Database
 from .errors import AppError
+from .permissions import UNATTENDED, clean_map
+from .scheduler import clean_schedule, next_run, tzinfo
 from .settings_store import DEFAULTS
+from .tools import BUILTIN_MODES
 
 FORMAT = "lanternkeep-backup"
-VERSION = 2  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
+VERSION = 3  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
+# 3: project tool permissions + unattended policy, conversation todos, scheduled tasks
 
 
 def _iso(v: Any) -> Any:
@@ -45,14 +49,15 @@ async def export_all(db: Database, include_embeddings: bool = False) -> dict[str
         ],
         "projects": [
             _row(r) for r in await db.fetch(
-                "SELECT id, name, instructions, model, use_global_files, skill_mode, created_at, updated_at FROM projects"
+                "SELECT id, name, instructions, model, use_global_files, skill_mode, tool_permissions, unattended_approval, "
+                "created_at, updated_at FROM projects"
             )
         ],
         "project_skills": await db.fetch("SELECT project_id, skill_id FROM project_skills"),
         "model_tags": await db.fetch("SELECT provider_id, model, tags FROM model_tags"),
         "conversations": [
             _row(r) for r in await db.fetch(
-                "SELECT id, title, system_prompt, model, project_id, created_at, updated_at FROM conversations"
+                "SELECT id, title, system_prompt, model, project_id, todos, created_at, updated_at FROM conversations"
             )
         ],
         "messages": [
@@ -70,6 +75,12 @@ async def export_all(db: Database, include_embeddings: bool = False) -> dict[str
             _row(r) for r in await db.fetch(f"SELECT file_id, ord, content{emb} FROM chunks ORDER BY file_id, ord")
         ],
         "conversation_files": await db.fetch("SELECT conversation_id, file_id FROM conversation_files"),
+        "scheduled_tasks": [
+            _row(r) for r in await db.fetch(
+                "SELECT id, project_id, name, prompt, schedule, timezone, enabled, model, conversation_id, created_at "
+                "FROM scheduled_tasks"
+            )
+        ],
     }
 
 
@@ -88,6 +99,11 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
         async with db.connection() as conn:
             async with conn.transaction():
                 for key, value in (data.get("settings") or {}).items():
+                    if key == "tool_permissions":
+                        try:
+                            value = clean_map(value, BUILTIN_MODES, allow_inherit=True)
+                        except AppError:
+                            continue
                     if key in DEFAULTS:
                         cur = await conn.execute(
                             "INSERT INTO settings (key, value) VALUES (%s,%s) ON CONFLICT DO NOTHING", (key, Jsonb(value))
@@ -108,12 +124,19 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                     bump("mcp_servers", cur.rowcount)
                 for pr in data.get("projects") or []:
                     mode = pr.get("skill_mode") if pr.get("skill_mode") in ("inherit", "custom") else "inherit"
+                    try:
+                        tperm = clean_map(pr.get("tool_permissions") or {}, BUILTIN_MODES, allow_inherit=True)
+                    except AppError:
+                        tperm = {}
+                    unatt = pr.get("unattended_approval") if pr.get("unattended_approval") in UNATTENDED else "deny"
                     cur = await conn.execute(
-                        """INSERT INTO projects (id, name, instructions, model, use_global_files, skill_mode, created_at, updated_at)
-                           VALUES (%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now()),COALESCE(%s::timestamptz, now()))
+                        """INSERT INTO projects (id, name, instructions, model, use_global_files, skill_mode,
+                                                tool_permissions, unattended_approval, created_at, updated_at)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now()),COALESCE(%s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
                         (pr["id"], str(pr["name"])[:100], pr.get("instructions") or "", pr.get("model") or "",
-                         bool(pr.get("use_global_files", True)), mode, pr.get("created_at"), pr.get("updated_at")),
+                         bool(pr.get("use_global_files", True)), mode, Jsonb(tperm), unatt,
+                         pr.get("created_at"), pr.get("updated_at")),
                     )
                     bump("projects", cur.rowcount)
                 for sk in data.get("skills") or []:
@@ -144,11 +167,12 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                 new_convs: set[str] = set()
                 for c in data.get("conversations") or []:
                     cur = await conn.execute(
-                        """INSERT INTO conversations (id, title, system_prompt, model, project_id, created_at, updated_at)
-                           VALUES (%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),
+                        """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, created_at, updated_at)
+                           VALUES (%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),%s,
                                    COALESCE(%s::timestamptz, now()),COALESCE(%s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
                         (c["id"], c.get("title", ""), c.get("system_prompt", ""), c.get("model", ""), c.get("project_id"),
+                         Jsonb(c.get("todos") if isinstance(c.get("todos"), list) else []),
                          c.get("created_at"), c.get("updated_at")),
                     )
                     if cur.rowcount:
@@ -209,6 +233,26 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                         (cf["conversation_id"], cf["file_id"], cf["conversation_id"], cf["file_id"]),
                     )
                     bump("conversation_files", cur.rowcount)
+                now = dt.datetime.now(dt.timezone.utc)
+                for t in data.get("scheduled_tasks") or []:
+                    try:
+                        sched = clean_schedule(t.get("schedule"))
+                        tzinfo(t.get("timezone") or "UTC")
+                    except AppError:
+                        continue
+                    enabled = bool(t.get("enabled", True))
+                    nxt = next_run(sched, t.get("timezone") or "UTC", now) if enabled else None
+                    cur = await conn.execute(
+                        """INSERT INTO scheduled_tasks (id, project_id, name, prompt, schedule, timezone, enabled, model,
+                                                       conversation_id, next_run_at, created_at)
+                           VALUES (%s,(SELECT id FROM projects WHERE id=%s),%s,%s,%s,%s,%s,%s,
+                                   (SELECT id FROM conversations WHERE id=%s),%s,COALESCE(%s::timestamptz, now()))
+                           ON CONFLICT DO NOTHING""",
+                        (t["id"], t.get("project_id"), str(t["name"])[:100], str(t["prompt"]), Jsonb(sched),
+                         t.get("timezone") or "UTC", enabled, t.get("model") or "", t.get("conversation_id"), nxt,
+                         t.get("created_at")),
+                    )
+                    bump("scheduled_tasks", cur.rowcount)
     except (KeyError, TypeError, ValueError) as exc:
         raise AppError("backup.invalid_format", 400) from exc
     return counts

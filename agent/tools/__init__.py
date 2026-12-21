@@ -1,89 +1,208 @@
-"""Built-in tools and dispatch, plus MCP tools exposed with a server prefix.
+"""Built-in tools, their permissions and dispatch, plus MCP tools exposed with a server prefix.
 
-Tool kinds:
-  * auto      - executed immediately (knowledge_search, web_search, web_fetch, memory_list, load_skill)
-  * propose   - recorded as a pending proposal; the user confirms in the UI; the loop does not wait
-                (memory_save, memory_delete)
-  * approve   - the loop pauses until the user approves or denies in the UI (every MCP tool)
+Every tool has a permission mode (see agent/permissions.py):
+  * allow - runs immediately
+  * auto  - (file_write, http_request) safe uses run immediately, risky ones ask first
+  * ask   - the loop pauses until the user approves or denies in the UI (or, in an unattended
+            run, is denied automatically / waits, per the project's setting)
+  * off   - not offered to the model; a call to it anyway is rejected
+memory_save / memory_delete are proposals: they never write anything until the user confirms in
+the UI, whatever the mode (only allow/off apply to them).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .. import permissions as perms
 from ..errors import AppError
 from ..mcp import TOOL_PREFIX
-from . import web
+from . import kb, web
 
 if TYPE_CHECKING:
     from ..services import Services
 
-BUILTIN_SPECS: dict[str, dict[str, Any]] = {
-    "knowledge_search": {
+STD = ["allow", "ask", "off"]
+AUTO = ["allow", "auto", "ask", "off"]
+PROPOSE = ["allow", "off"]
+
+
+def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {"type": "object", "properties": props, "required": required or []}
+
+
+FILE_REF = {"type": "string", "description": "File id or exact file name (see file_list)."}
+
+# name -> (group, modes, default mode, spec). Names, descriptions and parameter descriptions are
+# never localized, whatever the UI language.
+TOOLS: dict[str, dict[str, Any]] = {
+    "knowledge_search": {"group": "files", "modes": STD, "default": "allow", "spec": {
         "description": "Search the user's uploaded files (knowledge base). Returns the most relevant text chunks.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "What to look for."},
-                "limit": {"type": "integer", "description": "Max results (1-10).", "default": 6},
-            },
-            "required": ["query"],
-        },
-    },
-    "web_search": {
+        "parameters": _obj({
+            "query": {"type": "string", "description": "What to look for."},
+            "limit": {"type": "integer", "description": "Max results (1-10).", "default": 6},
+        }, ["query"])}},
+    "file_list": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
+        "description": (
+            "List the knowledge-base files visible in this conversation (the project's files, plus global files "
+            "if the project includes them; outside a project: global files) with id, name, size, type, "
+            "updated time and text status."),
+        "parameters": _obj({"name_filter": {"type": "string", "description": "Optional case-insensitive substring of the file name."}})}},
+    "file_read": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
+        "description": (
+            "Read a file's extracted text by id or exact name, in pages. Returns total_chars and next_offset; "
+            "call again with offset=next_offset to continue."),
+        "parameters": _obj({
+            "file": FILE_REF,
+            "offset": {"type": "integer", "description": "Character offset to start at (default 0).", "default": 0},
+            "limit": {"type": "integer", "description": f"Characters to return (default {kb.READ_DEFAULT}, max {kb.READ_MAX}).",
+                      "default": kb.READ_DEFAULT},
+        }, ["file"])}},
+    "file_search": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
+        "description": (
+            "Grep-style search of the text of files in this conversation's scope. Returns matching lines with "
+            "line numbers and surrounding lines. Use knowledge_search for meaning-based search."),
+        "parameters": _obj({
+            "pattern": {"type": "string", "description": "Text to find (or a Python regular expression if regex is true)."},
+            "regex": {"type": "boolean", "description": "Treat pattern as a regular expression.", "default": False},
+            "case_sensitive": {"type": "boolean", "default": False, "description": "Match case exactly."},
+            "file": {"type": "string", "description": "Optional: only search this file (id or exact name)."},
+            "context": {"type": "integer", "description": "Lines of context before and after (0-5).", "default": 1},
+            "max_results": {"type": "integer", "description": "Max matching lines (1-100).", "default": 30},
+        }, ["pattern"])}},
+    "file_write": {"group": "files", "modes": AUTO, "default": "auto", "needs_storage": True, "spec": {
+        "description": (
+            "Create a text file in the knowledge base (stored and indexed like an upload) in this conversation's "
+            "scope: the project if the chat is in one, otherwise global. mode=create fails if the name exists; "
+            "overwrite replaces it; append adds to its end. Changing an existing file may need the user's "
+            "approval. Text formats only (.md, .txt, .json, .csv, .py, ...); .md is added if there is no extension."),
+        "parameters": _obj({
+            "name": {"type": "string", "description": "File name, e.g. notes.md."},
+            "content": {"type": "string", "description": "The full text to write (or to append)."},
+            "mode": {"type": "string", "enum": ["create", "overwrite", "append"], "default": "create",
+                     "description": "create (default), overwrite or append."},
+        }, ["name", "content"])}},
+    "file_edit": {"group": "files", "modes": STD, "default": "ask", "needs_storage": True, "spec": {
+        "description": (
+            "Edit a text file by exact string replacement. old_string must match exactly once unless "
+            "replace_all is true. Read the file first so old_string matches exactly."),
+        "parameters": _obj({
+            "file": FILE_REF,
+            "old_string": {"type": "string", "description": "Exact text to replace."},
+            "new_string": {"type": "string", "description": "Replacement text."},
+            "replace_all": {"type": "boolean", "default": False, "description": "Replace every occurrence."},
+        }, ["file", "old_string", "new_string"])}},
+    "file_delete": {"group": "files", "modes": STD, "default": "ask", "needs_storage": True, "spec": {
+        "description": "Delete a knowledge-base file (its stored object and its index).",
+        "parameters": _obj({"file": FILE_REF}, ["file"])}},
+    "file_move": {"group": "files", "modes": STD, "default": "ask", "needs_storage": True, "spec": {
+        "description": "Rename a file and/or move it between this chat's project and the global files.",
+        "parameters": _obj({
+            "file": FILE_REF,
+            "new_name": {"type": "string", "description": "New file name (optional)."},
+            "scope": {"type": "string", "enum": ["project", "global"], "description": "Move to the project or to global files (optional)."},
+        }, ["file"])}},
+    "web_search": {"group": "web", "modes": STD, "default": "allow", "spec": {
         "description": "Search the web. Returns titles, URLs and snippets.",
-        "parameters": {
-            "type": "object",
-            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}},
-            "required": ["query"],
-        },
-    },
-    "web_fetch": {
+        "parameters": _obj({"query": {"type": "string", "description": "Search query."},
+                            "limit": {"type": "integer", "default": 5, "description": "Max results (1-10)."}}, ["query"])}},
+    "web_fetch": {"group": "web", "modes": STD, "default": "allow", "spec": {
         "description": "Fetch a public web page by URL and return its text content (truncated).",
-        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
-    },
-    "memory_save": {
+        "parameters": _obj({"url": {"type": "string", "description": "http(s) URL."}}, ["url"])}},
+    "http_request": {"group": "web", "modes": AUTO, "default": "auto", "spec": {
+        "description": (
+            "Send an HTTP request (GET, HEAD, POST, PUT, PATCH, DELETE) to a public URL and return status, headers "
+            "and body (size-capped). Private and internal addresses are blocked. Requests that change data "
+            "(anything but GET/HEAD) may need the user's approval."),
+        "parameters": _obj({
+            "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], "default": "GET",
+                       "description": "HTTP method."},
+            "url": {"type": "string", "description": "http(s) URL."},
+            "headers": {"type": "object", "description": "Request headers.", "additionalProperties": {"type": "string"}},
+            "body": {"type": "string", "description": "Raw request body (ignored if json is given)."},
+            "json": {"description": "JSON request body (sets Content-Type: application/json)."},
+            "timeout": {"type": "number", "description": "Seconds (1-60, default 20).", "default": 20},
+        }, ["url"])}},
+    "run_python": {"group": "code", "modes": STD, "default": "ask", "spec": {
+        "description": (
+            "Run Python 3 code in a separate process with a time limit and memory limit, in an empty temporary "
+            "working directory that is deleted afterwards. Returns stdout, stderr and the exit code. Print what you "
+            "need. input_files copies knowledge-base files into the working directory; output_files saves files the "
+            "code wrote back to the knowledge base (new files in this conversation's scope)."),
+        "parameters": _obj({
+            "code": {"type": "string", "description": "Python source to run."},
+            "input_files": {"type": "array", "items": {"type": "string"}, "description": "File ids or names to copy in (optional)."},
+            "output_files": {"type": "array", "items": {"type": "string"},
+                             "description": "Relative paths in the working directory to save to the knowledge base (optional)."},
+        }, ["code"])}},
+    "calculator": {"group": "code", "modes": STD, "default": "allow", "spec": {
+        "description": (
+            "Evaluate an arithmetic expression exactly: + - * / // % ** (or ^), parentheses, and functions like "
+            "sqrt, log, sin, factorial, round, min, max; constants pi, e."),
+        "parameters": _obj({"expression": {"type": "string", "description": "Expression, e.g. (2+3)*sqrt(16)."}}, ["expression"])}},
+    "current_time": {"group": "utility", "modes": STD, "default": "allow", "spec": {
+        "description": "Get the current date and time in UTC and, if a timezone is given, in that timezone.",
+        "parameters": _obj({"timezone": {"type": "string", "description": "Optional IANA timezone, e.g. Asia/Taipei."}})}},
+    "conversation_search": {"group": "utility", "modes": STD, "default": "allow", "spec": {
+        "description": (
+            "Search the user's past conversations (titles and messages) in this chat's scope: the project's chats, "
+            "or chats outside projects. Returns snippets with conversation ids and titles."),
+        "parameters": _obj({"query": {"type": "string", "description": "Words to look for."},
+                            "limit": {"type": "integer", "default": 10, "description": "Max results (1-30)."}}, ["query"])}},
+    "todo_write": {"group": "utility", "modes": STD, "default": "allow", "spec": {
+        "description": (
+            "Set this conversation's task list (replaces it). Use it to plan multi-step work and update item "
+            "statuses as you go; the user sees the list."),
+        "parameters": _obj({"items": {"type": "array", "description": "The whole list, in order.", "items": _obj({
+            "content": {"type": "string", "description": "The task."},
+            "status": {"type": "string", "enum": ["pending", "in_progress", "done"], "description": "Its status."},
+        }, ["content", "status"])}}, ["items"])}},
+    "todo_read": {"group": "utility", "modes": STD, "default": "allow", "spec": {
+        "description": "Read this conversation's task list.", "parameters": _obj({})}},
+    "memory_save": {"group": "memory", "modes": PROPOSE, "default": "allow", "spec": {
         "description": (
             "Propose a long-term memory about the user (a durable fact or preference). "
-            "The user must confirm it before it is saved. Keep it short and self-contained."
-        ),
-        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]},
-    },
-    "memory_list": {
-        "description": "List saved long-term memories with their ids.",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    "memory_delete": {
+            "The user must confirm it before it is saved. Keep it short and self-contained."),
+        "parameters": _obj({"content": {"type": "string", "description": "The memory."}}, ["content"])}},
+    "memory_list": {"group": "memory", "modes": STD, "default": "allow", "spec": {
+        "description": "List saved long-term memories with their ids.", "parameters": _obj({})}},
+    "memory_delete": {"group": "memory", "modes": PROPOSE, "default": "allow", "spec": {
         "description": "Propose deleting a saved memory by id. The user must confirm.",
-        "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
-    },
-    "load_skill": {
+        "parameters": _obj({"id": {"type": "integer", "description": "Memory id."}}, ["id"])}},
+    "load_skill": {"group": "skills", "modes": STD, "default": "allow", "spec": {
         "description": (
             "Load the full instructions of a skill listed under 'Available skills' in the system prompt. "
-            "Call it before doing a task the skill covers, then follow the returned instructions."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {"name": {"type": "string", "description": "Exact skill name from the list."}},
-            "required": ["name"],
-        },
-    },
+            "Call it before doing a task the skill covers, then follow the returned instructions."),
+        "parameters": _obj({"name": {"type": "string", "description": "Exact skill name from the list."}}, ["name"])}},
 }
-
+BUILTIN_SPECS = {k: v["spec"] for k, v in TOOLS.items()}  # kept for callers of the old name
+BUILTIN_MODES = {k: v["modes"] for k, v in TOOLS.items()}
 PROPOSE_TOOLS = {"memory_save", "memory_delete"}
+FILE_CHANGING = {"file_write", "file_edit", "file_delete", "file_move", "run_python"}
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+DISABLED_RESULT = "This tool is turned off in the user's tool permissions."
 
 
 @dataclass
 class ToolBox:
     specs: list[dict[str, Any]]
     mcp_map: dict[str, tuple[str, str]] = field(default_factory=dict)
+    modes: dict[str, str] = field(default_factory=dict)  # offered tool -> effective mode
 
     def kind(self, name: str) -> str:
-        if name.startswith(TOOL_PREFIX):
-            return "approve"
+        """auto (run now), propose, approve (always ask), maybe (auto: depends on the call), off."""
+        mode = self.modes.get(name)
+        if mode is None or mode == "off":
+            return "off"
         if name in PROPOSE_TOOLS:
             return "propose"
+        if mode == "ask":
+            return "approve"
+        if mode == "auto":
+            return "maybe"
         return "auto"
 
 
@@ -96,15 +215,53 @@ async def search_config(svc: "Services") -> tuple[str, str, str]:
     return provider, key, url
 
 
+async def global_permissions(svc: "Services") -> dict[str, Any]:
+    return await svc.settings.get("tool_permissions") or {}
+
+
 async def build_toolbox(svc: "Services", ctx: dict[str, Any] | None = None) -> ToolBox:
-    names = ["knowledge_search", "web_fetch", "memory_save", "memory_list", "memory_delete"]
-    if web.search_ready(*await search_config(svc)):
-        names.insert(1, "web_search")
-    if ctx and ctx.get("skills"):
-        names.append("load_skill")
-    specs = [{"type": "function", "function": {"name": n, **BUILTIN_SPECS[n]}} for n in names]
+    ctx = ctx or {}
+    glob = await global_permissions(svc)
+    proj = (ctx.get("project") or {}).get("tool_permissions") or {}
+    search_ok = web.search_ready(*await search_config(svc))
+    specs: list[dict[str, Any]] = []
+    modes: dict[str, str] = {}
+    for name, meta in TOOLS.items():
+        if name == "web_search" and not search_ok:
+            continue
+        if name == "load_skill" and not ctx.get("skills"):
+            continue
+        if meta.get("needs_storage") and not svc.storage.enabled:
+            continue
+        mode = perms.builtin_mode(name, meta["default"], glob, proj)
+        if mode not in meta["modes"]:
+            mode = meta["default"]
+        if mode == "off":
+            continue
+        modes[name] = mode
+        specs.append({"type": "function", "function": {"name": name, **meta["spec"]}})
     mcp_specs, mapping = await svc.mcp.tool_specs()
-    return ToolBox(specs + mcp_specs, mapping)
+    kept: dict[str, tuple[str, str]] = {}
+    for spec in mcp_specs:
+        name = spec["function"]["name"]
+        sid, tool = mapping[name]
+        mode = perms.mcp_mode(sid, tool, glob, proj)
+        if mode == "off":
+            continue
+        modes[name] = mode
+        kept[name] = (sid, tool)
+        specs.append(spec)
+    return ToolBox(specs, kept, modes)
+
+
+async def approval_reason(svc: "Services", name: str, args: dict[str, Any], ctx: dict[str, Any]) -> str | None:
+    """For a tool in "auto" mode: why this call needs approval, or None when it can run now."""
+    if name == "file_write":
+        return await kb.write_needs_approval(svc, args, ctx)
+    if name == "http_request":
+        method = str(args.get("method") or "GET").upper()
+        return None if method in SAFE_METHODS else "http_method"
+    return None
 
 
 def parse_args(raw: str | None) -> dict[str, Any]:
@@ -117,17 +274,22 @@ def parse_args(raw: str | None) -> dict[str, Any]:
         return {"_raw": raw[:2000]}
 
 
+def _dump(v: Any) -> str:
+    return json.dumps(v, ensure_ascii=False, default=str)
+
+
 async def run_auto_tool(
     svc: "Services", name: str, args: dict[str, Any], conversation_id: str, ctx: dict[str, Any] | None = None,
 ) -> str:
-    ctx = ctx or {}
+    ctx = {**(ctx or {}), "conversation_id": conversation_id}
     try:
+        if name in TOOLS and TOOLS[name].get("needs_storage") and not svc.storage.enabled:
+            return _dump({"error": "storage_not_configured",
+                          "message": "Object storage (S3) is not configured, so file tools are unavailable."})
         if name == "knowledge_search":
             limit = max(1, min(int(args.get("limit") or 6), 10))
-            project = ctx.get("project")
-            scope = {"project_id": project["id"], "include_global": project["use_global_files"]} if project else {}
-            hits = await svc.files.search(str(args.get("query", "")), k=limit, scope=scope)
-            return json.dumps({"results": hits}, ensure_ascii=False, default=str)
+            hits = await svc.files.search(str(args.get("query", "")), k=limit, scope=kb.scope_of(ctx))
+            return _dump({"results": hits})
         if name == "web_search":
             provider, key, url = await search_config(svc)
             return await web.web_search(svc.http, provider, key, str(args.get("query", "")), int(args.get("limit") or 5), url)
@@ -136,21 +298,159 @@ async def run_auto_tool(
             skill = next((s for s in ctx.get("skills") or [] if s["name"] == wanted), None)
             if not skill:
                 names = [s["name"] for s in ctx.get("skills") or []]
-                return json.dumps({"error": f"unknown or disabled skill {wanted!r}", "available": names}, ensure_ascii=False)
-            return json.dumps({"name": skill["name"], "description": skill["description"], "instructions": skill["body"]},
-                              ensure_ascii=False)
+                return _dump({"error": f"unknown or disabled skill {wanted!r}", "available": names})
+            return _dump({"name": skill["name"], "description": skill["description"], "instructions": skill["body"]})
         if name == "web_fetch":
             via = bool(await svc.settings.get("web_fetch_via_jina"))
             jkey = await svc.settings.secret("jina_api_key") if via else ""
             return await web.web_fetch(svc.http, str(args.get("url", "")), jkey, via)
+        if name == "http_request":
+            return _dump(await web.http_request(svc.http, args))
         if name == "memory_list":
             rows = await svc.memories.list()
-            return json.dumps({"memories": [{"id": r["id"], "content": r["content"]} for r in rows]}, ensure_ascii=False)
+            return _dump({"memories": [{"id": r["id"], "content": r["content"]} for r in rows]})
+        if name == "calculator":
+            from .calc import CalcError, calculate
+
+            try:
+                return _dump({"expression": str(args.get("expression", "")), "result": calculate(args.get("expression", ""))})
+            except CalcError as exc:
+                return _dump({"error": str(exc)})
+        if name == "current_time":
+            return _dump(current_time(args.get("timezone")))
+        if name == "conversation_search":
+            return _dump(await conversation_search(svc, args, ctx))
+        if name == "todo_write":
+            return _dump(await svc.conversations.set_todos(conversation_id, args.get("items")))
+        if name == "todo_read":
+            return _dump({"items": (await svc.conversations.get_meta(conversation_id)).get("todos") or []})
+        if name == "run_python":
+            return _dump(await run_python(svc, args, ctx))
+        fn = {"file_list": kb.file_list, "file_read": kb.file_read, "file_search": kb.file_search,
+              "file_write": kb.file_write, "file_edit": kb.file_edit, "file_delete": kb.file_delete,
+              "file_move": kb.file_move}.get(name)
+        if fn:
+            return _dump(await fn(svc, args, ctx))
+    except kb.ToolError as exc:
+        return _dump({"error": str(exc), **exc.extra})
     except AppError as exc:
-        return json.dumps({"error": exc.code, **{k: str(v) for k, v in exc.params.items()}})
+        return _dump({"error": exc.code, **{k: str(v) for k, v in exc.params.items()}})
     except (TypeError, ValueError) as exc:
-        return json.dumps({"error": f"bad arguments: {exc}"})
-    return json.dumps({"error": f"unknown tool {name}"})
+        return _dump({"error": f"bad arguments: {exc}"})
+    return _dump({"error": f"unknown tool {name}"})
+
+
+def current_time(tz: Any) -> dict[str, Any]:
+    now = dt.datetime.now(dt.timezone.utc)
+    out: dict[str, Any] = {"utc": now.isoformat(timespec="seconds"), "unix": int(now.timestamp()),
+                           "weekday_utc": now.strftime("%A")}
+    if tz:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            local = now.astimezone(ZoneInfo(str(tz)))
+        except (ZoneInfoNotFoundError, ValueError):
+            out["error"] = f"unknown timezone {tz!r}"
+            return out
+        off = local.utcoffset() or dt.timedelta()
+        mins = int(off.total_seconds() // 60)
+        out.update({"timezone": str(tz), "local": local.isoformat(timespec="seconds"),
+                    "weekday": local.strftime("%A"),
+                    "utc_offset": f"{'+' if mins >= 0 else '-'}{abs(mins) // 60:02d}:{abs(mins) % 60:02d}"})
+    return out
+
+
+async def conversation_search(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from ..files import _like_pattern, query_terms
+
+    q = str(args.get("query") or "").strip()[:300]
+    if not q:
+        raise kb.ToolError("query is required")
+    limit = max(1, min(int(args.get("limit") or 10), 30))
+    terms = query_terms(q)[:8] or [q.lower()]
+    pats = [_like_pattern(t) for t in terms]
+    project = ctx.get("project")
+    scope_sql = "c.project_id = %s" if project else "c.project_id IS NULL"
+    scope_params: list[Any] = [project["id"]] if project else []
+    rows = await svc.db.fetch(
+        f"""SELECT m.id AS message_id, m.role, m.content, m.created_at, c.id AS conversation_id, c.title,
+                   (SELECT count(*) FROM unnest(%s::text[]) p WHERE m.content ILIKE p OR c.title ILIKE p) AS hits
+            FROM messages m JOIN conversations c ON c.id = m.conversation_id
+            WHERE {scope_sql} AND c.id <> %s AND m.role IN ('user','assistant')
+              AND (m.content ILIKE ANY(%s::text[]) OR c.title ILIKE ANY(%s::text[]))
+            ORDER BY hits DESC, m.created_at DESC LIMIT %s""",
+        [pats, *scope_params, ctx.get("conversation_id") or "", pats, pats, limit],
+    )
+    out = []
+    for r in rows:
+        text = r["content"] or ""
+        low = text.lower()
+        pos = min((p for p in (low.find(t) for t in terms) if p >= 0), default=0)
+        start = max(0, pos - 120)
+        out.append({"conversation_id": r["conversation_id"], "title": r["title"], "message_id": r["message_id"],
+                    "role": r["role"], "created_at": str(r["created_at"]),
+                    "snippet": ("..." if start else "") + text[start:start + 400]})
+    return {"results": out}
+
+
+async def run_python(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    from . import pyexec
+
+    code = args.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise kb.ToolError("code is required")
+    if len(code) > 200_000:
+        raise kb.ToolError("code is too long")
+    inputs = args.get("input_files") or []
+    outputs = args.get("output_files") or []
+    if not isinstance(inputs, list) or not isinstance(outputs, list):
+        raise kb.ToolError("input_files and output_files must be lists")
+    if (inputs or outputs) and not svc.storage.enabled:
+        raise kb.ToolError("object storage (S3) is not configured, so input_files/output_files are unavailable")
+    timeout = float(await svc.settings.get("run_python_timeout"))
+    mem = int(await svc.settings.get("run_python_memory_mb"))
+
+    async def prepare(workdir: str) -> list[str]:
+        return await kb.read_inputs(svc, inputs, ctx, workdir) if inputs else []
+
+    async def collect(workdir: str) -> dict[str, Any]:
+        saved, errors = [], []
+        for rel in outputs[:20]:
+            p = pyexec.safe_rel(workdir, str(rel))
+            if p is None or not p.is_file():
+                errors.append({"path": str(rel), "error": "not found in the working directory"})
+                continue
+            size = p.stat().st_size
+            if size == 0 or size > svc.files.max_bytes:
+                errors.append({"path": str(rel), "error": "empty or larger than the upload limit"})
+                continue
+            name = await _unique_name(svc, kb.clean_name(p.name, default_ext="", text_only=False), kb.own_project(ctx))
+            ctype = kb.content_type_for(name) if os.path.splitext(name)[1].lower() in kb.WRITE_EXTS else _guess(name)
+            row = await svc.files.save_bytes(name, ctype, p.read_bytes(), kb.own_project(ctx))
+            saved.append({"id": row["id"], "name": row["filename"], "size": row["size"]})
+        out: dict[str, Any] = {}
+        if saved:
+            out["saved_files"] = saved
+        if errors:
+            out["output_errors"] = errors
+        return out
+
+    return await pyexec.run(code, timeout, mem, svc.files.max_bytes, prepare, collect if outputs else None)
+
+
+def _guess(name: str) -> str:
+    import mimetypes
+
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+async def _unique_name(svc: "Services", name: str, pid: str | None) -> str:
+    base, ext = os.path.splitext(name)
+    cand, n = name, 2
+    while await svc.files.find_in(cand, pid):
+        cand = f"{base} ({n}){ext}"
+        n += 1
+    return cand
 
 
 async def run_mcp_tool(svc: "Services", box: ToolBox, name: str, args: dict[str, Any]) -> str:
@@ -161,3 +461,7 @@ async def run_mcp_tool(svc: "Services", box: ToolBox, name: str, args: dict[str,
         return await svc.mcp.call_tool(target[0], target[1], args)
     except AppError as exc:
         return json.dumps({"error": exc.code})
+
+
+def is_mcp(name: str) -> bool:
+    return name.startswith(TOOL_PREFIX)

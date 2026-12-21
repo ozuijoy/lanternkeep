@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import uuid
+from collections import OrderedDict
 from typing import Any
 
 import httpx
@@ -49,6 +50,35 @@ def _like_pattern(term: str) -> str:
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
+class _BytesReader:
+    """Async `read(n)` over bytes, so in-memory content can go through the upload path."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+
+    async def read(self, n: int = -1) -> bytes:
+        end = len(self.data) if n < 0 else self.pos + n
+        chunk = self.data[self.pos:end]
+        self.pos += len(chunk)
+        return chunk
+
+
+def scope_where(scope: dict[str, Any] | None, alias: str = "f") -> tuple[str, list[Any]]:
+    """SQL condition for the files a conversation may see. A project sees its own files (plus
+    global ones when include_global); no project = global files only."""
+    scope = scope or {}
+    pid = scope.get("project_id") or None
+    if pid and scope.get("include_global", True):
+        return f"({alias}.project_id = %s OR {alias}.project_id IS NULL)", [pid]
+    if pid:
+        return f"{alias}.project_id = %s", [pid]
+    return f"{alias}.project_id IS NULL", []
+
+
+TEXT_CACHE_CHARS = 4_000_000
+
+
 class FileService:
     def __init__(
         self, db: Database, storage: Storage, settings: SettingsStore, providers: ProviderStore,
@@ -63,6 +93,7 @@ class FileService:
         self._wake = asyncio.Event()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._embed_lock = asyncio.Lock()
+        self._text_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
 
     # ------------------------------------------------------------------ upload
     async def save_upload(self, filename: str, content_type: str, stream: Any, project_id: str | None = None) -> dict[str, Any]:
@@ -151,7 +182,7 @@ class FileService:
         elif only_global:
             where = "WHERE f.project_id IS NULL"
         return await self.db.fetch(
-            f"""SELECT f.id, f.filename, f.content_type, f.size, f.status, f.error, f.char_count, f.created_at, f.project_id,
+            f"""SELECT f.id, f.filename, f.content_type, f.size, f.status, f.error, f.char_count, f.created_at, f.updated_at, f.project_id,
                       (SELECT count(*) FROM chunks c WHERE c.file_id=f.id) AS chunks,
                       (SELECT count(*) FROM chunks c WHERE c.file_id=f.id AND c.embedding IS NOT NULL) AS embedded
                FROM files f {where} ORDER BY f.created_at DESC""",
@@ -160,7 +191,7 @@ class FileService:
 
     async def get(self, fid: str) -> dict[str, Any]:
         row = await self.db.fetchrow(
-            "SELECT id, filename, content_type, size, status, error, char_count, created_at, s3_key, project_id FROM files WHERE id=%s",
+            "SELECT id, filename, content_type, size, status, error, char_count, created_at, updated_at, s3_key, project_id FROM files WHERE id=%s",
             (fid,),
         )
         if not row:
@@ -187,6 +218,117 @@ class FileService:
         if self.storage.enabled:
             await self.storage.delete(f["s3_key"])
         await self.db.execute("DELETE FROM files WHERE id=%s", (fid,))
+
+    # ------------------------------------------------------ model file tools
+    async def visible(self, scope: dict[str, Any] | None, name_filter: str = "", limit: int = 500) -> list[dict[str, Any]]:
+        where, params = scope_where(scope)
+        if name_filter:
+            where += " AND f.filename ILIKE %s"
+            params.append(_like_pattern(name_filter))
+        params.append(limit)
+        return await self.db.fetch(
+            f"""SELECT f.id, f.filename, f.content_type, f.size, f.status, f.char_count, f.created_at, f.updated_at,
+                       f.project_id, f.s3_key
+                FROM files f WHERE {where} ORDER BY f.updated_at DESC LIMIT %s""",
+            params,
+        )
+
+    async def resolve(self, ref: str, scope: dict[str, Any] | None) -> dict[str, Any]:
+        """A file by id or exact name among the files `scope` can see. A project's own file wins
+        over a global file of the same name."""
+        ref = str(ref or "").strip()
+        if not ref:
+            raise AppError("files.not_found", 404)
+        where, params = scope_where(scope)
+        rows = await self.db.fetch(
+            f"""SELECT f.id, f.filename, f.content_type, f.size, f.status, f.char_count, f.created_at, f.updated_at,
+                       f.project_id, f.s3_key
+                FROM files f WHERE {where} AND (f.id = %s OR f.filename = %s)
+                ORDER BY (f.id = %s) DESC, (f.project_id IS NULL), f.updated_at DESC""",
+            [*params, ref, ref, ref],
+        )
+        if not rows:
+            raise AppError("files.not_found", 404)
+        return rows[0]
+
+    async def find_in(self, name: str, project_id: str | None) -> dict[str, Any] | None:
+        """A file with exactly this name in one scope (a project's files, or global files)."""
+        if project_id:
+            return await self.db.fetchrow(
+                "SELECT id, filename, project_id, s3_key, content_type FROM files WHERE filename=%s AND project_id=%s "
+                "ORDER BY updated_at DESC LIMIT 1", (name, project_id))
+        return await self.db.fetchrow(
+            "SELECT id, filename, project_id, s3_key, content_type FROM files WHERE filename=%s AND project_id IS NULL "
+            "ORDER BY updated_at DESC LIMIT 1", (name,))
+
+    async def get_text(self, f: dict[str, Any]) -> str:
+        """The extracted text of a file (downloaded from S3 and extracted again, then cached)."""
+        key = (f["id"], str(f.get("updated_at")))
+        hit = self._text_cache.get(key)
+        if hit is not None:
+            self._text_cache.move_to_end(key)
+            return hit
+        fd, tmp = tempfile.mkstemp(prefix="lanternkeep-rd-")
+        os.close(fd)
+        try:
+            await self.storage.download_to(f["s3_key"], tmp)
+            ex = await asyncio.to_thread(extract_text, tmp, f["filename"], f.get("content_type") or "")
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        if ex.status != "ready":
+            raise AppError("files.no_text", 422, status=ex.status)
+        text = ex.text
+        if len(text) <= TEXT_CACHE_CHARS // 2:
+            self._text_cache[key] = text
+            total = sum(len(v) for v in self._text_cache.values())
+            while total > TEXT_CACHE_CHARS and self._text_cache:
+                _, old = self._text_cache.popitem(last=False)
+                total -= len(old)
+        return text
+
+    async def raw_text(self, f: dict[str, Any]) -> str:
+        """The stored bytes of a text file, decoded as UTF-8 (for exact edits and appends)."""
+        data = await self.storage.get_bytes(f["s3_key"], self.max_bytes)
+        return data.decode("utf-8", errors="replace")
+
+    async def save_bytes(self, filename: str, content_type: str, data: bytes, project_id: str | None = None) -> dict[str, Any]:
+        return await self.save_upload(filename, content_type, _BytesReader(data), project_id)
+
+    async def replace_content(self, fid: str, data: bytes, content_type: str) -> dict[str, Any]:
+        """Overwrite a file's object in S3 and re-index it (chunks, then embeddings in the background)."""
+        if not self.storage.enabled:
+            raise AppError("storage.not_configured", 503)
+        f = await self.get(fid)
+        if len(data) > self.max_bytes:
+            raise AppError("files.too_large", 413, max_mb=self.max_bytes // (1024 * 1024))
+        if not data:
+            raise AppError("files.empty", 400)
+        await self.storage.put_bytes(f["s3_key"], data, content_type)
+        await self.db.execute(
+            "UPDATE files SET size=%s, content_type=%s, status='processing', error=NULL, updated_at=now() WHERE id=%s",
+            (len(data), content_type, fid),
+        )
+        fd, tmp = tempfile.mkstemp(prefix="lanternkeep-up-")
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        task = asyncio.create_task(self._process(fid, tmp, f["filename"], content_type))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return await self.get(fid)
+
+    async def rename(self, fid: str, filename: str | None, project_id: Any = ...) -> dict[str, Any]:
+        sets, params = ["updated_at=now()"], []
+        if filename:
+            sets.append("filename=%s")
+            params.append(filename)
+        if project_id is not ...:
+            sets.append("project_id=%s")
+            params.append(project_id or None)
+        await self.db.execute(f"UPDATE files SET {', '.join(sets)} WHERE id=%s", (*params, fid))
+        return await self.get(fid)
 
     # ------------------------------------------------------------- embeddings
     async def _embedding_target(self) -> tuple[Any, str] | None:

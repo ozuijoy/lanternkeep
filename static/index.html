@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title></title>
+<script src="/static/theme.js"></script>
 <link rel="stylesheet" href="/static/style.css">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 </head>
@@ -30,6 +31,7 @@
       <button id="open-settings" class="ghost wide" data-i18n="settings.title"></button>
       <div class="row">
         <select id="lang-select" data-i18n-aria-label="common.language"></select>
+        <button id="theme-btn" type="button" class="icon-btn theme-btn"></button>
         <button id="logout" class="ghost" data-i18n="auth.logout"></button>
       </div>
     </div>
@@ -50,6 +52,7 @@
         <p class="muted" data-i18n="chat.welcome_body"></p>
       </div>
     </section>
+    <div id="todo-bar" class="todo-bar hidden"></div>
     <div id="attached-bar" class="attached-bar hidden"></div>
     <form id="composer" class="composer">
       <button type="button" id="attach-btn" class="icon-btn" data-i18n-title="chat.attach" data-i18n-aria-label="chat.attach">&#x1F4CE;</button>
@@ -107,6 +110,25 @@
       <label class="check"><input type="radio" name="pj-skill-mode" value="inherit" id="pj-skills-inherit"> <span data-i18n="projects.skills_inherit"></span></label>
       <label class="check"><input type="radio" name="pj-skill-mode" value="custom" id="pj-skills-custom"> <span data-i18n="projects.skills_custom"></span></label>
       <div id="pj-skill-list" class="pick-grid"></div>
+    </fieldset>
+    <fieldset class="plain">
+      <legend data-i18n="projects.permissions"></legend>
+      <p class="muted small" data-i18n="projects.permissions_hint"></p>
+      <label for="pj-unattended" data-i18n="perm.unattended"></label>
+      <select id="pj-unattended">
+        <option value="deny" data-i18n="perm.unattended_deny"></option>
+        <option value="wait" data-i18n="perm.unattended_wait"></option>
+      </select>
+      <p class="muted small hint" data-i18n="perm.unattended_hint"></p>
+      <details id="pj-perm-details" class="perm-details">
+        <summary data-i18n="projects.permissions_edit"></summary>
+        <div id="pj-perm-box" class="perm-box"></div>
+      </details>
+    </fieldset>
+    <fieldset class="plain">
+      <legend data-i18n="projects.tasks"></legend>
+      <ul id="pj-task-list" class="item-list compact"></ul>
+      <button type="button" id="pj-tasks-manage" class="ghost small" data-i18n="projects.tasks_manage"></button>
     </fieldset>
     <fieldset class="plain">
       <legend data-i18n="projects.files"></legend>
@@ -181,6 +203,8 @@
       <button data-tab="providers" data-i18n="settings.tab_providers"></button>
       <button data-tab="search" data-i18n="settings.tab_search"></button>
       <button data-tab="skills" data-i18n="settings.tab_skills"></button>
+      <button data-tab="tools" data-i18n="settings.tab_tools"></button>
+      <button data-tab="tasks" data-i18n="settings.tab_tasks"></button>
       <button data-tab="mcp" data-i18n="settings.tab_mcp"></button>
       <button data-tab="memory" data-i18n="settings.tab_memory"></button>
       <button data-tab="files" data-i18n="settings.tab_files"></button>
@@ -197,6 +221,12 @@
         <label for="s-rerank-model" data-i18n="settings.default_rerank_model"></label>
         <select id="s-rerank-model"></select>
         <p class="muted small" data-i18n="settings.rerank_hint"></p>
+        <label for="s-theme" data-i18n="theme.label"></label>
+        <select id="s-theme">
+          <option value="system" data-i18n="theme.system"></option>
+          <option value="light" data-i18n="theme.light"></option>
+          <option value="dark" data-i18n="theme.dark"></option>
+        </select>
         <label for="s-system" data-i18n="settings.global_system_prompt"></label>
         <textarea id="s-system" rows="5"></textarea>
         <div class="grid2">
@@ -295,6 +325,63 @@
         </form>
         <p class="muted small hint" data-i18n="skills.import_hint"></p>
         <div id="skill-list" class="top-gap"></div>
+      </section>
+
+      <section data-panel="tools">
+        <h3 data-i18n="settings.tab_tools"></h3>
+        <p class="muted small" data-i18n="perm.hint"></p>
+        <p class="muted small" data-i18n="perm.modes_hint"></p>
+        <label for="s-unattended" data-i18n="perm.unattended_global"></label>
+        <select id="s-unattended">
+          <option value="deny" data-i18n="perm.unattended_deny"></option>
+          <option value="wait" data-i18n="perm.unattended_wait"></option>
+        </select>
+        <p class="muted small hint" data-i18n="perm.unattended_global_hint"></p>
+        <div class="grid2">
+          <div><label for="s-py-timeout" data-i18n="perm.py_timeout"></label><input id="s-py-timeout" type="number" min="5" max="300" step="1"></div>
+          <div><label for="s-py-mem" data-i18n="perm.py_memory"></label><input id="s-py-mem" type="number" min="64" max="4096" step="32"></div>
+        </div>
+        <div id="perm-global" class="perm-box"></div>
+        <div class="actions sticky-actions"><button id="s-tools-save" class="primary" data-i18n="common.save"></button></div>
+      </section>
+
+      <section data-panel="tasks">
+        <h3 data-i18n="settings.tab_tasks"></h3>
+        <p class="muted small" data-i18n="tasks.hint"></p>
+        <div class="row scope-row">
+          <label for="task-filter" class="inline-label" data-i18n="tasks.filter"></label>
+          <select id="task-filter"></select>
+        </div>
+        <div id="task-list"></div>
+        <h4 id="tk-heading" data-i18n="tasks.add"></h4>
+        <form id="task-form" class="stack">
+          <input type="hidden" id="tk-id">
+          <label for="tk-name" data-i18n="tasks.name"></label>
+          <input id="tk-name" required maxlength="100">
+          <label for="tk-project" data-i18n="tasks.project"></label>
+          <select id="tk-project"></select>
+          <label for="tk-prompt" data-i18n="tasks.prompt"></label>
+          <textarea id="tk-prompt" rows="4" required data-i18n-placeholder="tasks.prompt_hint"></textarea>
+          <div class="grid2">
+            <div><label for="tk-type" data-i18n="tasks.schedule"></label>
+              <select id="tk-type">
+                <option value="interval" data-i18n="tasks.type_interval"></option>
+                <option value="daily" data-i18n="tasks.type_daily"></option>
+                <option value="cron" data-i18n="tasks.type_cron"></option>
+              </select></div>
+            <div class="tk-field" data-for="interval"><label for="tk-minutes" data-i18n="tasks.minutes"></label><input id="tk-minutes" type="number" min="1" step="1" value="60"></div>
+            <div class="tk-field" data-for="daily"><label for="tk-time" data-i18n="tasks.time"></label><input id="tk-time" type="time"></div>
+            <div class="tk-field" data-for="cron"><label for="tk-cron" data-i18n="tasks.cron"></label><input id="tk-cron" class="mono-input" data-i18n-placeholder="tasks.cron_hint"></div>
+            <div><label for="tk-tz" data-i18n="tasks.timezone"></label><input id="tk-tz" maxlength="64" autocomplete="off" spellcheck="false"></div>
+            <div><label for="tk-model" data-i18n="tasks.model"></label><select id="tk-model"></select></div>
+          </div>
+          <p class="muted small hint" data-i18n="tasks.cron_help"></p>
+          <label class="check top-gap"><input type="checkbox" id="tk-enabled" checked> <span data-i18n="tasks.enabled"></span></label>
+          <div class="actions">
+            <button type="button" id="tk-cancel" class="ghost hidden" data-i18n="common.cancel"></button>
+            <button type="submit" class="primary" data-i18n="common.save"></button>
+          </div>
+        </form>
       </section>
 
       <section data-panel="mcp">

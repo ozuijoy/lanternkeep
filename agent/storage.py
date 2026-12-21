@@ -53,6 +53,41 @@ class Storage:
         except Exception as exc:
             raise AppError("storage.upload_failed", 502) from exc
 
+    async def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
+        client = self._c()
+        try:
+            await asyncio.to_thread(
+                client.put_object, Bucket=self.cfg.s3_bucket, Key=key, Body=data, ContentType=content_type,
+            )
+        except Exception as exc:
+            raise AppError("storage.upload_failed", 502) from exc
+
+    async def download_to(self, key: str, path: str) -> None:
+        client = self._c()
+        try:
+            await asyncio.to_thread(client.download_file, self.cfg.s3_bucket, key, path)
+        except Exception as exc:
+            raise AppError("storage.download_failed", 502) from exc
+
+    async def get_bytes(self, key: str, max_bytes: int) -> bytes:
+        client = self._c()
+
+        def _get() -> bytes:
+            obj = client.get_object(Bucket=self.cfg.s3_bucket, Key=key)
+            body = obj["Body"]
+            try:
+                return body.read(max_bytes + 1)
+            finally:
+                body.close()
+
+        try:
+            data = await asyncio.to_thread(_get)
+        except Exception as exc:
+            raise AppError("storage.download_failed", 502) from exc
+        if len(data) > max_bytes:
+            raise AppError("files.too_large", 413, max_mb=max_bytes // (1024 * 1024))
+        return data
+
     async def delete(self, key: str) -> None:
         client = self._c()
         try:

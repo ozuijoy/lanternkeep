@@ -23,6 +23,11 @@ DEFAULTS: dict[str, Any] = {
     "web_fetch_via_jina": False,
     "memory_inject_chars": 4000,
     "ui_locale": "",
+    "ui_theme": "system",  # system | light | dark
+    "tool_permissions": {},  # see agent/permissions.py
+    "unattended_approval": "deny",  # scheduled runs outside projects: deny | wait
+    "run_python_timeout": 30,  # seconds
+    "run_python_memory_mb": 256,
 }
 
 SECRET_KEYS = ("jina_api_key", "tavily_api_key", "serper_api_key", "langsearch_api_key")
@@ -67,6 +72,29 @@ def _validate(key: str, value: Any) -> Any:
             if value not in WEB_SEARCH_PROVIDERS:
                 raise ValueError
             return value
+        if key == "ui_theme":
+            if value not in ("system", "light", "dark"):
+                raise ValueError
+            return value
+        if key == "tool_permissions":
+            from .permissions import clean_map
+            from .tools import BUILTIN_MODES
+
+            return clean_map(value, BUILTIN_MODES, allow_inherit=True)
+        if key == "unattended_approval":
+            if value not in ("deny", "wait"):
+                raise ValueError
+            return value
+        if key == "run_python_timeout":
+            v = int(value)
+            if not 5 <= v <= 300:
+                raise ValueError
+            return v
+        if key == "run_python_memory_mb":
+            v = int(value)
+            if not 64 <= v <= 4096:
+                raise ValueError
+            return v
         if key == "web_fetch_via_jina":
             return bool(value)
         if isinstance(DEFAULTS[key], str):

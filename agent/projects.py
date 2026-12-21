@@ -5,12 +5,14 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from .db import Jsonb
 from .errors import AppError
+from .permissions import UNATTENDED, clean_map
 
 if TYPE_CHECKING:
     from .services import Services
 
-COLS = "id, name, instructions, model, use_global_files, skill_mode, created_at, updated_at"
+COLS = "id, name, instructions, model, use_global_files, skill_mode, tool_permissions, unattended_approval, created_at, updated_at"
 SKILL_MODES = ("inherit", "custom")
 
 
@@ -81,6 +83,14 @@ class ProjectStore:
             if data["skill_mode"] not in SKILL_MODES:
                 raise AppError("request.invalid", 400)
             out["skill_mode"] = data["skill_mode"]
+        if "tool_permissions" in data:
+            from .tools import BUILTIN_MODES
+
+            out["tool_permissions"] = clean_map(data["tool_permissions"], BUILTIN_MODES, allow_inherit=True)
+        if "unattended_approval" in data:
+            if data["unattended_approval"] not in UNATTENDED:
+                raise AppError("request.invalid", 400)
+            out["unattended_approval"] = data["unattended_approval"]
         if "skill_ids" in data:
             ids = data["skill_ids"]
             if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or len(ids) > 500:
@@ -102,10 +112,12 @@ class ProjectStore:
         async with self.db.connection() as conn:
             async with conn.transaction():
                 await conn.execute(
-                    """INSERT INTO projects (id, name, instructions, model, use_global_files, skill_mode)
-                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    """INSERT INTO projects (id, name, instructions, model, use_global_files, skill_mode,
+                                            tool_permissions, unattended_approval)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (pid, v["name"], v.get("instructions", ""), v.get("model", ""),
-                     v.get("use_global_files", True), v.get("skill_mode", "inherit")),
+                     v.get("use_global_files", True), v.get("skill_mode", "inherit"),
+                     Jsonb(v.get("tool_permissions") or {}), v.get("unattended_approval", "deny")),
                 )
                 if "skill_ids" in v:
                     await self._set_skills(conn, pid, v["skill_ids"])
@@ -114,7 +126,10 @@ class ProjectStore:
     async def update(self, pid: str, data: dict[str, Any]) -> dict[str, Any]:
         await self.get(pid)
         v = self._clean(data, partial=True)
-        cols = [k for k in ("name", "instructions", "model", "use_global_files", "skill_mode") if k in v]
+        if "tool_permissions" in v:
+            v["tool_permissions"] = Jsonb(v["tool_permissions"])
+        cols = [k for k in ("name", "instructions", "model", "use_global_files", "skill_mode",
+                            "tool_permissions", "unattended_approval") if k in v]
         async with self.db.connection() as conn:
             async with conn.transaction():
                 if cols:

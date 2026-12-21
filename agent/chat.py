@@ -16,6 +16,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -24,7 +25,10 @@ from psycopg.types.json import Jsonb
 
 from . import llm
 from .errors import AppError
-from .tools import ToolBox, build_toolbox, parse_args, run_auto_tool, run_mcp_tool
+from .tools import (
+    DISABLED_RESULT, FILE_CHANGING, ToolBox, approval_reason, build_toolbox, is_mcp, parse_args, run_auto_tool,
+    run_mcp_tool,
+)
 
 if TYPE_CHECKING:
     from .services import Services
@@ -36,6 +40,12 @@ HISTORY_CHAR_BUDGET = 200_000
 FLUSH_EVERY = 0.75
 DENIED_RESULT = json.dumps({"error": "denied", "message": "The user denied this tool call."})
 CANCELLED_RESULT = json.dumps({"error": "cancelled", "message": "This tool call was cancelled."})
+AUTO_DENIED_RESULT = json.dumps({
+    "error": "denied", "message": "This tool call needs the user's approval, but this is an unattended (scheduled) "
+    "run, so it was denied automatically. Continue without it, or explain what needs approval.",
+})
+PAUSE_KINDS = ("mcp", "tool")  # approvals that pause the loop until decided
+TODO_STATUSES = ("pending", "in_progress", "done")
 PROPOSED_RESULT = "Proposal recorded. It is shown to the user, who must confirm it in the UI; it is not saved yet."
 
 MSG_COLS = "id, conversation_id, role, content, tool_calls, tool_call_id, name, status, meta, created_at"
@@ -51,8 +61,24 @@ class Live:
     conversation_id: str
     task: asyncio.Task[Any] | None = None
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
-    partial: dict[int, str] = field(default_factory=dict)
+    # streamed text per message, kept as a list of pieces (string += in a dict is quadratic)
+    parts: dict[int, list[str]] = field(default_factory=dict)
     partial_len: dict[int, int] = field(default_factory=dict)
+    unattended: bool = False
+    task_id: str | None = None
+    policy: str = "deny"
+
+    def text(self, msg_id: int) -> str:
+        pieces = self.parts.get(msg_id)
+        if not pieces:
+            return ""
+        if len(pieces) > 1:
+            pieces[:] = ["".join(pieces)]
+        return pieces[0]
+
+    @property
+    def partial(self) -> dict[int, str]:
+        return {k: self.text(k) for k in self.parts}
 
     def publish(self, ev: dict[str, Any]) -> None:
         for q in list(self.subscribers):
@@ -81,7 +107,8 @@ class ConversationStore:
         return await self.db.fetch(
             f"""SELECT c.id, c.title, c.model, c.project_id, c.created_at, c.updated_at,
                        (SELECT g.status FROM generations g WHERE g.conversation_id=c.id AND g.status IN ('running','waiting_approval')
-                        ORDER BY g.created_at DESC LIMIT 1) AS active_status
+                        ORDER BY g.created_at DESC LIMIT 1) AS active_status,
+                       EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.conversation_id=c.id) AS is_task
                 FROM conversations c {where} ORDER BY c.updated_at DESC LIMIT %s""",
             params,
         )
@@ -99,7 +126,8 @@ class ConversationStore:
 
     async def get_meta(self, cid: str) -> dict[str, Any]:
         row = await self.db.fetchrow(
-            "SELECT id, title, system_prompt, model, project_id, created_at, updated_at FROM conversations WHERE id=%s", (cid,)
+            "SELECT id, title, system_prompt, model, project_id, todos, created_at, updated_at FROM conversations WHERE id=%s",
+            (cid,),
         )
         if not row:
             raise AppError("chat.not_found", 404)
@@ -115,8 +143,8 @@ class ConversationStore:
         live = self.svc.engine.live.get(gen["id"]) if gen else None
         if live:
             for m in msgs:
-                if m["id"] in live.partial:
-                    m["content"] = live.partial[m["id"]]
+                if m["id"] in live.parts:
+                    m["content"] = live.text(m["id"])
         approvals = await self.db.fetch(
             "SELECT * FROM tool_approvals WHERE conversation_id=%s ORDER BY created_at", (cid,)
         )
@@ -125,6 +153,18 @@ class ConversationStore:
         conv["approvals"] = approvals
         conv["files"] = await self.svc.files.attached(cid)
         return conv
+
+    async def set_todos(self, cid: str, items: Any) -> dict[str, Any]:
+        if not isinstance(items, list) or len(items) > 50:
+            raise ValueError("items must be a list of at most 50 tasks")
+        clean = []
+        for it in items:
+            if not isinstance(it, dict) or not isinstance(it.get("content"), str) or not it["content"].strip():
+                raise ValueError("each item needs a non-empty content string")
+            status = it.get("status") if it.get("status") in TODO_STATUSES else "pending"
+            clean.append({"content": it["content"].strip()[:500], "status": status})
+        await self.db.execute("UPDATE conversations SET todos=%s WHERE id=%s", (Jsonb(clean), cid))
+        return {"ok": True, "items": clean}
 
     async def update(self, cid: str, data: dict[str, Any]) -> dict[str, Any]:
         await self.get_meta(cid)
@@ -172,7 +212,7 @@ class Engine:
         await self.db.execute("UPDATE messages SET status='interrupted' WHERE status='streaming'")
 
     # ---------------------------------------------------------------- entry
-    async def start(self, cid: str, text: str) -> str:
+    async def start(self, cid: str, text: str, unattended: bool = False, task_id: str | None = None) -> str:
         text = (text or "").strip()
         if not text:
             raise AppError("chat.empty_message", 400)
@@ -191,7 +231,8 @@ class Engine:
                     "INSERT INTO messages (conversation_id, role, content) VALUES (%s,'user',%s)", (cid, text)
                 )
                 await conn.execute(
-                    "INSERT INTO generations (id, conversation_id, status) VALUES (%s,%s,'running')", (gid, cid)
+                    "INSERT INTO generations (id, conversation_id, status, unattended, task_id) VALUES (%s,%s,'running',%s,%s)",
+                    (gid, cid, unattended, task_id),
                 )
                 title_sql = ", title=%s" if not conv["title"] else ""
                 params: tuple[Any, ...] = ((" ".join(text.split()))[:60], cid) if not conv["title"] else (cid,)
@@ -218,12 +259,14 @@ class Engine:
             raise AppError("chat.generation_not_found", 404)
         if row["status"] == "waiting_approval":
             await self.db.execute(
-                "UPDATE tool_approvals SET status='cancelled', decided_at=now() WHERE generation_id=%s AND status='pending' AND kind='mcp'",
+                "UPDATE tool_approvals SET status='cancelled', decided_at=now() WHERE generation_id=%s AND status='pending' "
+                "AND kind IN ('mcp','tool')",
                 (gid,),
             )
             await self.db.execute(
                 "UPDATE generations SET status='stopped', updated_at=now() WHERE id=%s AND status='waiting_approval'", (gid,)
             )
+            await self.sync_task_run(gid)
 
     async def wait(self, gid: str, timeout: float = 30) -> None:
         """Test helper: wait for a generation's current task."""
@@ -256,9 +299,9 @@ class Engine:
         if not n:
             raise AppError("approval.already_decided", 409)
         resumed = False
-        if row["kind"] == "mcp" and row["generation_id"]:
+        if row["kind"] in PAUSE_KINDS and row["generation_id"]:
             left = await self.db.fetchval(
-                "SELECT count(*) FROM tool_approvals WHERE generation_id=%s AND kind='mcp' AND status='pending'",
+                "SELECT count(*) FROM tool_approvals WHERE generation_id=%s AND kind IN ('mcp','tool') AND status='pending'",
                 (row["generation_id"],),
             )
             if left == 0:
@@ -288,14 +331,20 @@ class Engine:
             if not live:
                 yield {"type": "done", "status": gen["status"], "error": gen["error"]}
                 return
+            pending: deque[dict[str, Any] | None] = deque()
             while True:
-                try:
-                    ev = await asyncio.wait_for(q.get(), timeout=15)
-                except asyncio.TimeoutError:
-                    yield None
-                    continue
+                if pending:
+                    ev = pending.popleft()
+                else:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        yield None
+                        continue
                 if ev is None:
                     return
+                if ev["type"] == "delta":
+                    ev = coalesce_deltas(ev, q, pending)
                 yield ev
         finally:
             if live:
@@ -305,7 +354,7 @@ class Engine:
     async def _context(self, conv: dict[str, Any]) -> dict[str, Any]:
         """Per-chat context: its project (if any) and the skills it may use."""
         project = await self.svc.projects.maybe(conv.get("project_id"))
-        return {"project": project, "skills": await self.svc.skills.available(project)}
+        return {"project": project, "skills": await self.svc.skills.available(project), "conversation_id": conv["id"]}
 
     async def _model_for(self, conv: dict[str, Any], ctx: dict[str, Any] | None = None) -> tuple[Any, str]:
         project = (ctx or {}).get("project") if ctx is not None else await self.svc.projects.maybe(conv.get("project_id"))
@@ -343,9 +392,14 @@ class Engine:
             if project else "the user's global files"
         )
         parts.append(
-            f"Tools: knowledge_search searches {scope}. memory_save only proposes a memory; "
-            "the user confirms it. MCP tools run only after the user approves each call."
+            f"Tools: knowledge_search and the file_* tools work on {scope}; file_write creates new files there. "
+            "memory_save only proposes a memory; the user confirms it. Some tool calls need the user's approval "
+            "first (their tool permissions decide which); a denied call returns an error result."
         )
+        todos = conv.get("todos") or []
+        if todos:
+            parts.append("Current task list (todo_write updates it):\n" + "\n".join(
+                f"- [{t.get('status', 'pending')}] {t.get('content', '')}" for t in todos))
         return "\n\n".join(parts)
 
     async def _history(self, conv: dict[str, Any], ctx: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -409,6 +463,11 @@ class Engine:
         try:
             conv = await self.svc.conversations.get_meta(cid)
             ctx = await self._context(conv)
+            gen = await self.db.fetchrow("SELECT unattended, task_id FROM generations WHERE id=%s", (gid,)) or {}
+            live.unattended, live.task_id = bool(gen.get("unattended")), gen.get("task_id")
+            project = ctx.get("project")
+            live.policy = (project or {}).get("unattended_approval") or await self.svc.settings.get("unattended_approval")
+            ctx["unattended"] = live.unattended
             provider, model = await self._model_for(conv, ctx)
             box = await build_toolbox(self.svc, ctx)
             temperature = float(await self.svc.settings.get("temperature"))
@@ -417,13 +476,14 @@ class Engine:
             rounds = int(await self.db.fetchval("SELECT rounds FROM generations WHERE id=%s", (gid,)) or 0)
             live.publish({"type": "status", "status": "running"})
             if resume:
-                await self._run_decided_tools(live, box)
+                await self._run_decided_tools(live, box, ctx)
             while True:
-                tools = box.specs if rounds < max_rounds else None
+                tools = (box.specs or None) if rounds < max_rounds else None
+                conv = await self.svc.conversations.get_meta(cid)  # fresh todos for the system prompt
                 history = await self._history(conv, ctx)
                 msg = await self._insert_message(cid, "assistant", "", status="streaming", meta={"model": model, "provider": provider.name})
                 msg_id = msg["id"]
-                live.partial[msg_id] = ""
+                live.parts[msg_id] = []
                 live.partial_len[msg_id] = 0
                 live.publish({"type": "message", "message": msg})
                 last_flush = time.monotonic()
@@ -431,15 +491,17 @@ class Engine:
                 async for ev in llm.stream_chat(self.svc.http, provider, model, history, tools, temperature, max_tokens):
                     if ev["type"] == "text":
                         pos = live.partial_len[msg_id]
-                        live.partial[msg_id] += ev["text"]
+                        live.parts[msg_id].append(ev["text"])
                         live.partial_len[msg_id] = pos + u16len(ev["text"])
                         live.publish({"type": "delta", "message_id": msg_id, "pos": pos, "text": ev["text"]})
+                        # DB writes are batched: at most one UPDATE per FLUSH_EVERY seconds while streaming
                         if time.monotonic() - last_flush > FLUSH_EVERY:
-                            await self.db.execute("UPDATE messages SET content=%s WHERE id=%s", (live.partial[msg_id], msg_id))
+                            await self.db.execute("UPDATE messages SET content=%s WHERE id=%s", (live.text(msg_id), msg_id))
                             last_flush = time.monotonic()
                     elif ev["type"] == "done":
                         tool_calls = ev["tool_calls"] if tools else []
-                content = live.partial.pop(msg_id, "")
+                content = live.text(msg_id)
+                live.parts.pop(msg_id, None)
                 live.partial_len.pop(msg_id, None)
                 final = await self.db.fetchrow(
                     f"UPDATE messages SET content=%s, tool_calls=%s, status='done' WHERE id=%s RETURNING {MSG_COLS}",
@@ -472,16 +534,38 @@ class Engine:
             await self._finish_abnormal(live, msg_id, "error", "internal")
             live.publish({"type": "done", "status": "error", "error": "internal"})
         finally:
+            if live.task_id:
+                try:
+                    await self.sync_task_run(gid)
+                except Exception:
+                    log.exception("could not record task run")
             live.publish(None)  # type: ignore[arg-type]
             if self.live.get(gid) is live:
                 del self.live[gid]
+
+    async def sync_task_run(self, gid: str) -> None:
+        """Copy a scheduled run's generation status to its task_runs row and task."""
+        g = await self.db.fetchrow("SELECT status, error, task_id FROM generations WHERE id=%s", (gid,))
+        if not g or not g["task_id"]:
+            return
+        final = g["status"] not in ("running",)
+        await self.db.execute(
+            "UPDATE task_runs SET status=%s, error=%s, finished_at=CASE WHEN %s THEN now() ELSE NULL END "
+            "WHERE generation_id=%s",
+            (g["status"], g["error"], final and g["status"] != "waiting_approval", gid),
+        )
+        await self.db.execute(
+            "UPDATE scheduled_tasks SET last_status=%s, last_error=%s WHERE id=%s",
+            (g["status"], g["error"], g["task_id"]),
+        )
 
     async def _finish_abnormal(
         self, live: Live, msg_id: int | None, status: str, code: str | None, params: dict[str, Any] | None = None
     ) -> None:
         try:
             if msg_id is not None:
-                content = live.partial.pop(msg_id, "")
+                content = live.text(msg_id)
+                live.parts.pop(msg_id, None)
                 meta = {"error": code, "params": {k: str(v) for k, v in (params or {}).items()}} if code else {}
                 await self.db.execute(
                     "UPDATE messages SET content=%s, status=%s, meta=meta || %s WHERE id=%s",
@@ -497,38 +581,65 @@ class Engine:
             log.exception("could not record generation end")
 
     async def _handle_tool_calls(self, live: Live, box: ToolBox, msg: dict[str, Any], ctx: dict[str, Any] | None = None) -> bool:
+        ctx = ctx or {}
         waiting = False
         for call in msg["tool_calls"] or []:
             name = call["function"]["name"]
             args = parse_args(call["function"].get("arguments"))
             kind = box.kind(name)
-            if kind == "approve":
-                ap = await self._create_approval(live, msg["id"], call, "mcp", name, args)
-                live.publish({"type": "approval", "approval": ap})
-                waiting = True
-            elif kind == "propose":
+            if kind == "off":  # not offered (turned off, unknown, or unavailable): never run it
+                await self._tool_result(live, call, json.dumps({"error": "tool_disabled", "message": DISABLED_RESULT}))
+                continue
+            if kind == "propose":
                 ap = await self._create_approval(live, msg["id"], call, name, name, args)
                 live.publish({"type": "approval", "approval": ap})
                 await self._tool_result(live, call, PROPOSED_RESULT)
-            else:
-                live.publish({"type": "tool_running", "tool_call_id": call["id"], "name": name})
-                result = await run_auto_tool(self.svc, name, args, live.conversation_id, ctx)
-                await self._tool_result(live, call, result)
+                continue
+            reason = "ask" if kind == "approve" else (await approval_reason(self.svc, name, args, ctx) if kind == "maybe" else None)
+            if reason:
+                ap_kind = "mcp" if is_mcp(name) else "tool"
+                if live.unattended and live.policy != "wait":
+                    ap = await self._create_approval(live, msg["id"], call, ap_kind, name, args, reason, status="auto_denied")
+                    live.publish({"type": "approval", "approval": ap})
+                    await self._tool_result(live, call, AUTO_DENIED_RESULT)
+                    continue
+                ap = await self._create_approval(live, msg["id"], call, ap_kind, name, args, reason)
+                live.publish({"type": "approval", "approval": ap})
+                waiting = True
+                continue
+            await self._execute(live, box, call, name, args, ctx)
         return waiting
 
+    async def _execute(self, live: Live, box: ToolBox, call: dict[str, Any], name: str, args: dict[str, Any],
+                       ctx: dict[str, Any]) -> None:
+        live.publish({"type": "tool_running", "tool_call_id": call["id"], "name": name})
+        if is_mcp(name):
+            result = await run_mcp_tool(self.svc, box, name, args)
+        else:
+            result = await run_auto_tool(self.svc, name, args, live.conversation_id, ctx)
+        await self._tool_result(live, call, result)
+        if name == "todo_write":
+            meta = await self.svc.conversations.get_meta(live.conversation_id)
+            live.publish({"type": "todos", "todos": meta.get("todos") or []})
+        elif name in FILE_CHANGING:
+            live.publish({"type": "files_changed"})
+
     async def _create_approval(
-        self, live: Live, message_id: int, call: dict[str, Any], kind: str, name: str, args: dict[str, Any]
+        self, live: Live, message_id: int, call: dict[str, Any], kind: str, name: str, args: dict[str, Any],
+        reason: str | None = None, status: str = "pending",
     ) -> dict[str, Any]:
         row = await self.db.fetchrow(
-            """INSERT INTO tool_approvals (id, generation_id, conversation_id, message_id, tool_call_id, kind, tool_name, arguments)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-            (uuid.uuid4().hex, live.gen_id, live.conversation_id, message_id, call["id"], kind, name, Jsonb(args)),
+            """INSERT INTO tool_approvals (id, generation_id, conversation_id, message_id, tool_call_id, kind, tool_name,
+                                          arguments, reason, status, decided_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s = 'pending' THEN NULL ELSE now() END) RETURNING *""",
+            (uuid.uuid4().hex, live.gen_id, live.conversation_id, message_id, call["id"], kind, name, Jsonb(args),
+             reason, status, status),
         )
         assert row
         return row
 
-    async def _run_decided_tools(self, live: Live, box: ToolBox) -> None:
-        """On resume: execute approved MCP calls of the last assistant message; report denials."""
+    async def _run_decided_tools(self, live: Live, box: ToolBox, ctx: dict[str, Any] | None = None) -> None:
+        """On resume: execute approved calls of the last assistant message; report denials."""
         msg = await self.db.fetchrow(
             f"""SELECT {MSG_COLS} FROM messages WHERE conversation_id=%s AND role='assistant' AND tool_calls IS NOT NULL
                 ORDER BY id DESC LIMIT 1""",
@@ -546,18 +657,41 @@ class Engine:
         approvals = {
             r["tool_call_id"]: r
             for r in await self.db.fetch(
-                "SELECT * FROM tool_approvals WHERE message_id=%s AND kind='mcp'", (msg["id"],)
+                "SELECT * FROM tool_approvals WHERE message_id=%s AND kind IN ('mcp','tool')", (msg["id"],)
             )
         }
         for call in msg["tool_calls"]:
             if call["id"] in answered:
                 continue
             ap = approvals.get(call["id"])
-            if ap and ap["status"] == "approved":
-                live.publish({"type": "tool_running", "tool_call_id": call["id"], "name": call["function"]["name"]})
-                result = await run_mcp_tool(self.svc, box, call["function"]["name"], ap["arguments"] or {})
-            elif ap and ap["status"] == "denied":
+            name = call["function"]["name"]
+            if ap and ap["status"] == "approved" and box.kind(name) == "off":  # turned off while waiting
+                result = json.dumps({"error": "tool_disabled", "message": DISABLED_RESULT})
+            elif ap and ap["status"] == "approved":
+                await self._execute(live, box, call, name, ap["arguments"] or {}, ctx or {})
+                continue
+            elif ap and ap["status"] in ("denied", "auto_denied"):
                 result = DENIED_RESULT
             else:
                 result = CANCELLED_RESULT
             await self._tool_result(live, call, result)
+
+
+def coalesce_deltas(ev: dict[str, Any], q: "asyncio.Queue[dict[str, Any] | None]",
+                    pending: "deque[dict[str, Any] | None]") -> dict[str, Any]:
+    """Merge deltas already waiting in a subscriber's queue into one SSE event (same message,
+    contiguous positions). Nothing waits for more text, so this adds no latency; it only cuts the
+    number of events (and browser renders) when the model streams faster than the client reads."""
+    text = [ev["text"]]
+    end = ev["pos"] + u16len(ev["text"])
+    while not q.empty():
+        nxt = q.get_nowait()
+        if nxt is not None and nxt["type"] == "delta" and nxt["message_id"] == ev["message_id"] and nxt["pos"] == end:
+            text.append(nxt["text"])
+            end += u16len(nxt["text"])
+            continue
+        pending.append(nxt)
+        break
+    if len(text) == 1:
+        return ev
+    return {**ev, "text": "".join(text)}
