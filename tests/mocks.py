@@ -95,7 +95,8 @@ def llm_app(ctl: LLMControl) -> Starlette:
             last_user = next((m["content"] for m in reversed(body["messages"]) if m["role"] == "user"), "")
             step = {"text": f"echo: {last_user}"}
         if step.get("status"):
-            return JSONResponse({"error": {"message": "boom"}}, status_code=step["status"])
+            return JSONResponse({"error": {"message": step.get("message", "boom")}}, status_code=step["status"],
+                                headers=step.get("headers"))
         delay = float(step.get("delay", 0))
 
         async def gen():

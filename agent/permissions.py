@@ -15,7 +15,8 @@ from .errors import AppError
 
 MODES = ("allow", "auto", "ask", "off")
 OVERRIDE = ("inherit",) + MODES
-UNATTENDED = ("deny", "wait")
+UNATTENDED = ("allow", "wait", "deny")  # scheduled runs: run Ask tools / wait for approval / deny them
+TASK_POLICIES = ("inherit",) + UNATTENDED
 MCP_DEFAULT = "ask"
 
 

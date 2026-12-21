@@ -98,14 +98,17 @@ async def test_stop_generation(client, llm, app_server):
     assert await wait_gen(app_server["svc"], gid2) == "done"
 
 
-async def test_busy_and_errors(client, llm, app_server):
+async def test_busy_and_errors(client, llm, app_server, monkeypatch):
+    from agent import llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "BACKOFF_BASE", 0.01)
     llm["ctl"].push({"text": "slow " * 30, "delay": 0.02})
     cid = await new_conv(client)
     gid = await send(client, cid, "one")
     r = await client.post(f"/api/conversations/{cid}/messages", json={"content": "two"})
     assert r.status_code == 409 and r.json()["error"]["code"] == "chat.busy"
     await wait_gen(app_server["svc"], gid)
-    llm["ctl"].push({"status": 500})
+    llm["ctl"].push(*[{"status": 500}] * llm_mod.MAX_ATTEMPTS)  # every retry fails too
     gid = await send(client, cid, "fail please")
     assert await wait_gen(app_server["svc"], gid) == "error"
     conv = (await client.get(f"/api/conversations/{cid}")).json()

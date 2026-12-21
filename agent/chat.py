@@ -189,6 +189,74 @@ class ConversationStore:
             )
         return await self.get_meta(cid)
 
+    async def fork(self, cid: str, upto_message_id: int) -> dict[str, Any]:
+        """A new conversation with this one's messages up to and including `upto_message_id`
+        (a branch: the original stays as it is). Attachments and the task list are copied."""
+        conv = await self.get_meta(cid)
+        if not await self.db.fetchval("SELECT 1 FROM messages WHERE id=%s AND conversation_id=%s", (upto_message_id, cid)):
+            raise AppError("chat.message_not_found", 404)
+        new_id = uuid.uuid4().hex
+        title = ("\u2442 " + (conv["title"] or "").removeprefix("\u2442 "))[:200]
+        async with self.db.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos)
+                       SELECT %s, %s, system_prompt, model, project_id, todos FROM conversations WHERE id=%s""",
+                    (new_id, title, cid))
+                await conn.execute(
+                    """INSERT INTO messages (conversation_id, role, content, tool_calls, tool_call_id, name, status, meta, created_at)
+                        SELECT %s, role, content, tool_calls, tool_call_id, name,
+                               CASE WHEN status='streaming' THEN 'interrupted' ELSE status END, meta, created_at
+                        FROM messages WHERE conversation_id=%s AND id <= %s ORDER BY id""",
+                    (new_id, cid, upto_message_id))
+                await conn.execute(
+                    "INSERT INTO conversation_files (conversation_id, file_id) SELECT %s, file_id FROM conversation_files "
+                    "WHERE conversation_id=%s", (new_id, cid))
+        return await self.get_meta(new_id)
+
+    async def export(self, cid: str, fmt: str, tr: Any = None) -> tuple[str, str]:
+        """(body, file name) of a conversation as Markdown or JSON. `tr(key)` gives the
+        Markdown's headings in the user's language."""
+        tr = tr or (lambda k, **kw: {"export.user": "User", "export.assistant": "Assistant",
+                                     "export.tool_call": "Tool call: {name}", "export.tool_result": "Tool result: {name}",
+                                     "export.system_prompt": "System prompt", "chat.untitled": "Untitled"}[k].format(**kw))
+        conv = await self.get_full(cid)
+        safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in (conv["title"] or "conversation")).strip()[:80]
+        safe = safe or "conversation"
+        if fmt == "json":
+            from fastapi.encoders import jsonable_encoder
+
+            keep = {k: conv[k] for k in ("id", "title", "system_prompt", "model", "project_id", "todos", "created_at",
+                                          "updated_at", "messages", "approvals", "files")}
+            return json.dumps(jsonable_encoder(keep), ensure_ascii=False, indent=2), safe + ".json"
+        out = [f"# {conv['title'] or tr('chat.untitled')}", ""]
+        if conv.get("system_prompt"):
+            out += ["> " + tr("export.system_prompt") + ": " + conv["system_prompt"].replace("\n", "\n> "), ""]
+        for m in conv["messages"]:
+            ts = str(m["created_at"])[:19]
+            if m["role"] == "user":
+                out += [f"## {tr('export.user')} · {ts}", "", m["content"] or "", ""]
+            elif m["role"] == "assistant":
+                model = (m.get("meta") or {}).get("model") or ""
+                out += [f"## {tr('export.assistant')}{(' (' + model + ')') if model else ''} · {ts}", ""]
+                if m["content"]:
+                    out += [m["content"], ""]
+                for tc in m.get("tool_calls") or []:
+                    args = tc["function"].get("arguments") or ""
+                    try:
+                        args = json.dumps(json.loads(args), ensure_ascii=False, indent=2)
+                    except ValueError:
+                        pass
+                    out += [f"<details><summary>{tr('export.tool_call', name=tc['function']['name'])}</summary>", "", "```json", args, "```",
+                            "", "</details>", ""]
+                if m["status"] in ("error", "stopped", "interrupted"):
+                    out += [f"_({m['status']})_", ""]
+            elif m["role"] == "tool":
+                body = (m["content"] or "")[:20000]
+                out += [f"<details><summary>{tr('export.tool_result', name=m.get('name') or '')}</summary>", "", "```", body, "```", "",
+                        "</details>", ""]
+        return "\n".join(out).rstrip() + "\n", safe + ".md"
+
     async def delete(self, cid: str) -> None:
         await self.get_meta(cid)
         for gid, live in list(self.svc.engine.live.items()):
@@ -237,6 +305,37 @@ class Engine:
                 title_sql = ", title=%s" if not conv["title"] else ""
                 params: tuple[Any, ...] = ((" ".join(text.split()))[:60], cid) if not conv["title"] else (cid,)
                 await conn.execute(f"UPDATE conversations SET updated_at=now(){title_sql} WHERE id=%s", params)
+        self._launch(gid, cid, resume=False)
+        return gid
+
+    async def rerun(self, cid: str, message_id: int, text: str | None = None) -> str:
+        """Answer a user message again: everything after it is removed, and a new generation
+        starts. With `text`, the message is edited first (edit and resend); without, the reply is
+        regenerated. Use fork() first to keep the old version."""
+        conv = await self.svc.conversations.get_meta(cid)
+        m = await self.db.fetchrow("SELECT id, role FROM messages WHERE id=%s AND conversation_id=%s", (message_id, cid))
+        if not m or m["role"] != "user":
+            raise AppError("chat.message_not_found", 404)
+        if text is not None:
+            text = text.strip()
+            if not text:
+                raise AppError("chat.empty_message", 400)
+            if len(text) > 200_000:
+                raise AppError("chat.message_too_long", 400)
+        if await self.db.fetchrow(
+            "SELECT 1 FROM generations WHERE conversation_id=%s AND status IN ('running','waiting_approval')", (cid,)
+        ):
+            raise AppError("chat.busy", 409)
+        await self._model_for(conv)
+        gid = uuid.uuid4().hex
+        async with self.db.connection() as conn:
+            async with conn.transaction():
+                if text is not None:
+                    await conn.execute("UPDATE messages SET content=%s WHERE id=%s", (text, message_id))
+                await conn.execute("DELETE FROM messages WHERE conversation_id=%s AND id > %s", (cid, message_id))
+                await conn.execute(
+                    "INSERT INTO generations (id, conversation_id, status) VALUES (%s,%s,'running')", (gid, cid))
+                await conn.execute("UPDATE conversations SET updated_at=now() WHERE id=%s", (cid,))
         self._launch(gid, cid, resume=False)
         return gid
 
@@ -393,6 +492,9 @@ class Engine:
         )
         parts.append(
             f"Tools: knowledge_search and the file_* tools work on {scope}; file_write creates new files there. "
+            "Files live in folders and are addressed by path (e.g. notes/2026/plan.md). Before creating files, "
+            "look at the existing structure with file_list and put new files in fitting folders (create sensible "
+            "ones such as reports/, notes/, data/ when none fit) rather than piling them up in the root. "
             "memory_save only proposes a memory; the user confirms it. Some tool calls need the user's approval "
             "first (their tool permissions decide which); a denied call returns an error result."
         )
@@ -467,6 +569,10 @@ class Engine:
             live.unattended, live.task_id = bool(gen.get("unattended")), gen.get("task_id")
             project = ctx.get("project")
             live.policy = (project or {}).get("unattended_approval") or await self.svc.settings.get("unattended_approval")
+            if live.task_id:
+                tp = await self.db.fetchval("SELECT approval_policy FROM scheduled_tasks WHERE id=%s", (live.task_id,))
+                if tp and tp != "inherit":
+                    live.policy = tp
             ctx["unattended"] = live.unattended
             provider, model = await self._model_for(conv, ctx)
             box = await build_toolbox(self.svc, ctx)
@@ -488,7 +594,21 @@ class Engine:
                 live.publish({"type": "message", "message": msg})
                 last_flush = time.monotonic()
                 tool_calls: list[dict[str, Any]] = []
-                async for ev in llm.stream_chat(self.svc.http, provider, model, history, tools, temperature, max_tokens):
+                last_args = 0.0
+
+                async def on_retry(attempt: int, wait: float, reason: str) -> None:
+                    live.publish({"type": "retrying", "attempt": attempt, "max": llm.MAX_ATTEMPTS - 1,
+                                  "wait": round(wait, 1), "reason": reason})
+
+                async for ev in llm.stream_chat(self.svc.http, provider, model, history, tools, temperature, max_tokens,
+                                                on_retry=on_retry):
+                    if ev["type"] == "tool_args":  # the model is still writing a tool call's arguments
+                        now = time.monotonic()
+                        if now - last_args > 0.25:
+                            last_args = now
+                            live.publish({"type": "tool_args", "message_id": msg_id, "index": ev["index"],
+                                          "name": ev["name"], "length": ev["length"]})
+                        continue
                     if ev["type"] == "text":
                         pos = live.partial_len[msg_id]
                         live.parts[msg_id].append(ev["text"])
@@ -598,6 +718,12 @@ class Engine:
             reason = "ask" if kind == "approve" else (await approval_reason(self.svc, name, args, ctx) if kind == "maybe" else None)
             if reason:
                 ap_kind = "mcp" if is_mcp(name) else "tool"
+                if live.unattended and live.policy == "allow":
+                    # full access: run it now, but record and show it as auto-approved
+                    ap = await self._create_approval(live, msg["id"], call, ap_kind, name, args, reason, status="auto_approved")
+                    live.publish({"type": "approval", "approval": ap})
+                    await self._execute(live, box, call, name, args, ctx)
+                    continue
                 if live.unattended and live.policy != "wait":
                     ap = await self._create_approval(live, msg["id"], call, ap_kind, name, args, reason, status="auto_denied")
                     live.publish({"type": "approval", "approval": ap})

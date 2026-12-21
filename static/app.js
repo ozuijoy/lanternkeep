@@ -13,9 +13,11 @@
   function el(tag, attrs, children) {
     var e = document.createElement(tag);
     if (attrs) Object.keys(attrs).forEach(function (k) {
+      if (attrs[k] === null || attrs[k] === undefined) return;
       if (k === 'text') e.textContent = attrs[k];
       else if (k === 'html') e.innerHTML = attrs[k];
       else if (k === 'class') e.className = attrs[k];
+      else if (k === 'style') e.style.cssText = attrs[k]; // CSSOM: allowed by the CSP (style attributes are not)
       else if (k.indexOf('on') === 0) e.addEventListener(k.slice(2), attrs[k]);
       else e.setAttribute(k, attrs[k]);
     });
@@ -103,7 +105,7 @@
     var title = el('button', { class: 'conv-title', text: c.title || t('chat.untitled'), title: c.title || '' });
     title.addEventListener('click', function () { openConversation(c.id); closeSidebar(); });
     if (c.active_status) li.appendChild(el('span', { class: 'dot ' + c.active_status, title: t('gen.status_' + c.active_status) }));
-    if (c.is_task) li.appendChild(el('span', { class: 'task-mark', title: t('tasks.conv_badge'), 'aria-label': t('tasks.conv_badge'), text: '\u23F1' }));
+    if (c.is_task) li.appendChild(el('span', { class: 'task-mark', title: t('tasks.conv_badge'), 'aria-label': t('tasks.conv_badge'), role: 'img' }));
     li.appendChild(title);
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.rename'), 'aria-label': t('common.rename'), text: '\u270E', onclick: function () { renameConv(c); } }));
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.delete'), 'aria-label': t('common.delete'), text: '\u2715', onclick: function () { deleteConv(c); } }));
@@ -196,6 +198,7 @@
   // ------------------------------------------------------------------ conversation
   async function openConversation(id) {
     detach();
+    state.renderFrom = undefined; state.toolArgs = {};
     try {
       state.conv = await api('GET', '/api/conversations/' + id);
       try { localStorage.setItem('lanternkeep.conv', id); } catch (e) { /* ignore */ }
@@ -213,6 +216,7 @@
     setBusy(g ? g.status : null, g ? g.id : null);
   }
   function renderHeader() {
+    renderContext();
     $('chat-title').textContent = state.conv ? (state.conv.title || t('chat.untitled')) : t('chat.new');
     var p = projectById(state.conv ? state.conv.project_id : state.pendingProject);
     var badge = $('chat-project');
@@ -233,10 +237,20 @@
   }
   // A message node is reused when nothing it shows has changed, so reloading a long conversation
   // (after every reply, on reattach, on focus) does not re-parse every message's Markdown.
-  function msgSig(m, approvalsByCall) {
-    var aps = (m.tool_calls || []).map(function (tc) { var a = approvalsByCall[tc.id]; return a ? a.id + a.status : ''; }).join(',');
-    return [I18N.state.code, m.status, (m.content || '').length, (m.tool_calls || []).length, aps, (m.meta || {}).model || '', (m.meta || {}).error || ''].join('|');
+  function resultsMap() {
+    var r = {};
+    ((state.conv && state.conv.messages) || []).forEach(function (m) { if (m.role === 'tool' && m.tool_call_id) r[m.tool_call_id] = m; });
+    return r;
   }
+  function msgSig(m, approvalsByCall, results) {
+    var aps = (m.tool_calls || []).map(function (tc) {
+      var a = approvalsByCall[tc.id], r = results && results[tc.id];
+      return (a ? a.id + a.status : '') + ':' + (r ? r.id + '.' + (r.content || '').length : '');
+    }).join(',');
+    return [I18N.state.code, m.status, (m.content || '').length, (m.tool_calls || []).length, aps, (m.meta || {}).model || '',
+      (m.meta || {}).error || '', isLastTurn(m) ? '1' : '0', busyNow() ? 'b' : ''].join('|');
+  }
+  var WINDOW = 120; // messages rendered at once; earlier ones load when scrolled to the top
   function renderConversation(force) {
     renderHeader();
     renderAttached();
@@ -245,69 +259,237 @@
     streamCache = {};
     if (!state.conv || state.conv.messages.length === 0) {
       box.textContent = '';
+      box.removeAttribute('data-conv');
       var w = el('div', { class: 'welcome' }, [el('h1', { text: t('chat.welcome_title') }), el('p', { class: 'muted', text: t('chat.welcome_body') })]);
       if (state.models.length === 0) w.appendChild(el('p', { class: 'banner warn', text: t('chat.no_models') }));
+      w.appendChild(el('p', { class: 'muted small shortcuts-hint', text: t('chat.shortcuts_hint') }));
       box.appendChild(w);
       return;
     }
+    var msgs = state.conv.messages;
+    if (box.getAttribute('data-conv') !== state.conv.id || state.renderFrom === undefined) state.renderFrom = Math.max(0, msgs.length - WINDOW);
+    if (state.renderFrom > msgs.length) state.renderFrom = Math.max(0, msgs.length - WINDOW);
     var approvalsByCall = approvalMap();
+    var results = resultsMap();
     var old = {};
     if (!force && box.getAttribute('data-conv') === state.conv.id) {
       box.querySelectorAll(':scope > .msg[data-id]').forEach(function (n) { old[n.getAttribute('data-id')] = n; });
     }
     var frag = document.createDocumentFragment();
-    state.conv.messages.forEach(function (m) {
-      var sig = msgSig(m, approvalsByCall);
+    if (state.renderFrom > 0) frag.appendChild(earlierButton());
+    for (var i = state.renderFrom; i < msgs.length; i++) {
+      var m = msgs[i];
+      var sig = msgSig(m, approvalsByCall, results);
       var n = old[m.id];
-      if (!n || n.getAttribute('data-sig') !== sig || m.status === 'streaming') { n = renderMessage(m, approvalsByCall); n.setAttribute('data-sig', sig); }
+      if (!n || n.getAttribute('data-sig') !== sig || m.status === 'streaming') { n = renderMessage(m, approvalsByCall, results); n.setAttribute('data-sig', sig); }
       frag.appendChild(n);
-    });
+    }
+    var keepScroll = box.getAttribute('data-conv') === state.conv.id && box.scrollHeight - box.scrollTop - box.clientHeight > 160;
+    var prevTop = box.scrollTop;
     box.textContent = '';
     box.appendChild(frag);
     box.setAttribute('data-conv', state.conv.id);
     stats.fullRenders++;
-    scrollBottom(true);
+    if (keepScroll) box.scrollTop = prevTop; else scrollBottom(true);
+    observeEarlier();
+  }
+  function earlierButton() {
+    return el('div', { class: 'earlier' }, [el('button', { type: 'button', class: 'ghost small', id: 'earlier-btn',
+      text: t('chat.show_earlier', { n: state.renderFrom }), onclick: showEarlier })]);
+  }
+  var earlierObserver = null;
+  function observeEarlier() {
+    if (earlierObserver) earlierObserver.disconnect();
+    var b = $('earlier-btn');
+    if (!b || !window.IntersectionObserver) return;
+    earlierObserver = new IntersectionObserver(function (entries) {
+      if (entries.some(function (e) { return e.isIntersecting; })) showEarlier();
+    }, { root: $('messages'), rootMargin: '400px 0px 0px 0px' });
+    earlierObserver.observe(b);
+  }
+  function showEarlier() {
+    if (!state.conv || !state.renderFrom) return;
+    var box = $('messages');
+    var before = box.scrollHeight, top = box.scrollTop;
+    var from = Math.max(0, state.renderFrom - WINDOW);
+    var approvalsByCall = approvalMap(), results = resultsMap();
+    var prevFrom = state.renderFrom;
+    state.renderFrom = from;
+    var frag = document.createDocumentFragment();
+    if (from > 0) frag.appendChild(earlierButton());
+    for (var i = from; i < prevFrom; i++) {
+      var m = state.conv.messages[i];
+      var n = renderMessage(m, approvalsByCall, results); n.setAttribute('data-sig', msgSig(m, approvalsByCall, results));
+      frag.appendChild(n);
+    }
+    var oldBtn = box.querySelector(':scope > .earlier');
+    if (oldBtn) oldBtn.replaceWith(frag); else box.insertBefore(frag, box.firstChild);
+    box.scrollTop = top + (box.scrollHeight - before);
+    observeEarlier();
   }
   function scrollBottom(force) {
     var box = $('messages');
     if (force || box.scrollHeight - box.scrollTop - box.clientHeight < 160) box.scrollTop = box.scrollHeight;
   }
-  function renderMessage(m, approvalsByCall) {
+  function busyNow() { return state.genStatus === 'running' || state.genStatus === 'waiting_approval'; }
+  // The last assistant message of the conversation's last turn (where Regenerate is offered)
+  function isLastTurn(m) {
+    if (!state.conv || m.role !== 'assistant') return false;
+    var msgs = state.conv.messages;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant') return msgs[i].id === m.id;
+      if (msgs[i].role === 'user') return false;
+    }
+    return false;
+  }
+  function userBefore(m) {
+    var msgs = state.conv.messages, idx = msgs.indexOf(m);
+    for (var i = idx; i >= 0; i--) if (msgs[i].role === 'user') return msgs[i];
+    return null;
+  }
+  function copyText(text) {
+    var done = function () { toast(t('chat.copied'), 'ok'); };
+    if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done, function () { legacyCopy(text); done(); }); return; }
+    legacyCopy(text); done();
+  }
+  function legacyCopy(text) {
+    var ta = el('textarea', { class: 'sr-only' }); ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+    ta.remove();
+  }
+  function decorateCode(node) {
+    node.querySelectorAll('pre').forEach(function (pre) {
+      if (pre.querySelector(':scope > .copy-code')) return;
+      pre.classList.add('has-copy');
+      pre.appendChild(el('button', { type: 'button', class: 'copy-code', text: t('chat.copy'), 'aria-label': t('chat.copy_code'),
+        onclick: function () { var c = pre.querySelector('code'); copyText((c || pre).textContent.replace(new RegExp(t('chat.copy') + '$'), '')); } }));
+    });
+  }
+  function msgActions(m) {
+    var row = el('div', { class: 'msg-actions' });
+    var busy = busyNow();
+    var act = function (label, icon, fn, disabled) {
+      var b = el('button', { type: 'button', class: 'icon-btn small act-btn', title: label, 'aria-label': label, onclick: fn },
+        [el('span', { class: 'act-ico ico-' + icon, 'aria-hidden': 'true' })]);
+      if (disabled) b.disabled = true;
+      row.appendChild(b);
+    };
+    if (m.role === 'user') {
+      act(t('chat.edit_message'), 'edit', function () { startEdit(m); }, busy);
+      act(t('chat.branch_here'), 'branch', function () { forkAt(m); });
+      act(t('chat.copy'), 'copy', function () { copyText(m.content || ''); });
+    } else {
+      if (m.content) act(t('chat.copy'), 'copy', function () { copyText(m.content || ''); });
+      if (isLastTurn(m)) act(t('chat.regenerate'), 'regen', function () { regenerate(m); }, busy);
+      act(t('chat.branch_here'), 'branch', function () { forkAt(m); });
+    }
+    return row;
+  }
+  function renderMessage(m, approvalsByCall, results) {
+    results = results || resultsMap();
     var wrap = el('div', { class: 'msg ' + m.role, 'data-id': m.id });
     if (m.role === 'user') {
       wrap.appendChild(el('div', { class: 'bubble user-text', text: m.content }));
+      wrap.appendChild(msgActions(m));
       return wrap;
     }
     if (m.role === 'tool') {
+      // shown inside its call's card; a stray result (its call is gone) is shown on its own
+      if (m.tool_call_id && state.conv.messages.some(function (x) { return (x.tool_calls || []).some(function (tc) { return tc.id === m.tool_call_id; }); })) {
+        wrap.classList.add('hidden'); return wrap;
+      }
       var d = el('details', { class: 'tool-result' });
-      var skillName = null;
-      if (m.name === 'load_skill') { try { skillName = JSON.parse(m.content).name || null; } catch (e) { skillName = null; } }
-      d.appendChild(el('summary', { text: skillName ? t('tool.skill_result', { name: skillName }) : t('tool.result', { name: m.name || '' }) }));
+      d.appendChild(el('summary', { text: t('tool.result', { name: m.name || '' }) }));
       d.appendChild(el('pre', { text: (m.content || '').slice(0, 20000) }));
       wrap.appendChild(d);
       return wrap;
     }
     var body = el('div', { class: 'bubble md' });
     body.innerHTML = renderMarkdown(m.content || '');
-    if (m.status === 'streaming' && !m.content) body.appendChild(el('span', { class: 'typing', text: t('chat.thinking') }));
+    if (m.status === 'streaming' && !m.content && !(m.tool_calls || []).length) body.appendChild(el('span', { class: 'typing', text: state.toolArgs && state.toolArgs[m.id] ? '' : t('chat.thinking') }));
     wrap.appendChild(body);
+    if (m.status !== 'streaming') decorateCode(body);
+    if (m.status === 'streaming' && state.toolArgs && state.toolArgs[m.id]) {
+      var ta = state.toolArgs[m.id];
+      wrap.appendChild(el('div', { class: 'tool-card preparing' }, [el('span', { class: 'spinner', 'aria-hidden': 'true' }),
+        el('span', { text: t('tool.preparing', { name: ta.name || '', n: ta.length }) })]));
+    }
     (m.tool_calls || []).forEach(function (tc) {
-      var isSkill = tc.function.name === 'load_skill';
-      var d2 = el('details', { class: 'tool-call' + (isSkill ? ' skill-call' : '') });
-      var label = t('tool.call', { name: tc.function.name });
-      if (isSkill) { try { label = t('tool.skill_loaded', { name: JSON.parse(tc.function.arguments || '{}').name || '' }); } catch (e) { /* keep generic */ } }
-      d2.appendChild(el('summary', { text: label }));
-      d2.appendChild(el('pre', { text: prettyArgs(tc.function.arguments) }));
-      wrap.appendChild(d2);
       var ap = approvalsByCall && approvalsByCall[tc.id];
-      if (ap) wrap.appendChild(renderApproval(ap));
+      wrap.appendChild(toolCard(m, tc, ap, results[tc.id]));
+      if (ap && ap.status === 'pending') wrap.appendChild(renderApproval(ap));
     });
     var meta = m.meta || {};
     if (m.status === 'error') wrap.appendChild(el('div', { class: 'msg-note error', text: meta.error ? t('err.' + meta.error, meta.params || {}) : t('err.internal') }));
     else if (m.status === 'stopped') wrap.appendChild(el('div', { class: 'msg-note', text: t('chat.stopped') }));
     else if (m.status === 'interrupted') wrap.appendChild(el('div', { class: 'msg-note', text: t('chat.interrupted') }));
-    if (meta.model && m.status !== 'streaming') wrap.appendChild(el('div', { class: 'msg-meta', text: meta.model }));
+    if (m.status !== 'streaming') {
+      var foot = el('div', { class: 'msg-foot' });
+      if (meta.model) foot.appendChild(el('span', { class: 'msg-meta', text: meta.model }));
+      if (m.content || isLastTurn(m)) foot.appendChild(msgActions(m));
+      wrap.appendChild(foot);
+    }
     return wrap;
+  }
+  function parseJson(s) { try { return JSON.parse(s); } catch (e) { return null; } }
+  function toolTarget(name, a) {
+    if (!a) return '';
+    var v = a.name || a.file || a.path || a.to && (a.file + ' \u2192 ' + a.to) || a.url || a.query || a.pattern || a.expression || a.text || '';
+    if (name === 'file_move' && a.file) v = a.file + ' \u2192 ' + (a.to || a.new_name || a.scope || '');
+    return String(v).slice(0, 120);
+  }
+  function diffView(oldText, newText) {
+    var pre = el('pre', { class: 'diff' });
+    String(oldText || '').split('\n').forEach(function (l) { pre.appendChild(el('span', { class: 'del', text: '- ' + l + '\n' })); });
+    String(newText || '').split('\n').forEach(function (l) { pre.appendChild(el('span', { class: 'add', text: '+ ' + l + '\n' })); });
+    return pre;
+  }
+  function unifiedView(text) {
+    var pre = el('pre', { class: 'diff' });
+    String(text || '').split('\n').forEach(function (l) {
+      var cls = l.indexOf('+++') === 0 || l.indexOf('---') === 0 ? 'hdr' : (l[0] === '+' ? 'add' : (l[0] === '-' ? 'del' : (l.indexOf('@@') === 0 ? 'hunk' : '')));
+      pre.appendChild(el('span', { class: cls, text: l + '\n' }));
+    });
+    return pre;
+  }
+  function toolCard(m, tc, ap, res) {
+    var name = tc.function.name;
+    var args = parseJson(tc.function.arguments || '{}') || {};
+    var out = res ? parseJson(res.content) : null;
+    var stateKey = res ? (out && out.error ? (out.error === 'denied' ? 'denied' : 'error') : 'done')
+      : (ap && ap.status === 'pending' ? 'waiting' : (m.status === 'streaming' || busyNow() ? 'running' : 'cancelled'));
+    var isSkill = name === 'load_skill';
+    var d = el('details', { class: 'tool-card ' + stateKey + (isSkill ? ' skill-call' : ''), 'data-call': tc.id });
+    if (ap && ap.status === 'pending') d.open = false;
+    var sum = el('summary', {});
+    sum.appendChild(el('span', { class: 'tool-state-icon ' + stateKey, 'aria-hidden': 'true', text: { done: '\u2713', error: '\u2715', denied: '\u2298', waiting: '\u23F8', running: '\u2026', cancelled: '\u2013' }[stateKey] }));
+    sum.appendChild(el('span', { class: 'tool-name', text: isSkill ? t('tool.skill_loaded', { name: args.name || '' }) : name }));
+    var target = isSkill ? '' : toolTarget(name, args);
+    if (target) sum.appendChild(el('span', { class: 'tool-target', text: target }));
+    if (ap && ap.status === 'auto_approved') sum.appendChild(el('span', { class: 'badge auto-approved', text: t('tool.auto_approved_badge') }));
+    else if (ap && ap.status !== 'pending') sum.appendChild(el('span', { class: 'badge ap-' + ap.status, text: t('approval.status_' + ap.status) }));
+    sum.appendChild(el('span', { class: 'sr-only', text: t('tool.state_' + stateKey) }));
+    d.appendChild(sum);
+    var bodyEl = el('div', { class: 'tool-body' });
+    if (name === 'file_edit' && typeof args.old_string === 'string') {
+      bodyEl.appendChild(el('div', { class: 'tool-label', text: t('tool.changes') }));
+      bodyEl.appendChild(diffView(args.old_string, args.new_string));
+    } else if (name === 'file_write' && typeof args.content === 'string') {
+      bodyEl.appendChild(el('div', { class: 'tool-label', text: t('tool.content_' + (args.mode || 'create')) }));
+      bodyEl.appendChild(el('pre', { class: 'approval-content', text: args.content.slice(0, 20000) }));
+    } else if (name === 'run_python' && typeof args.code === 'string') {
+      bodyEl.appendChild(el('pre', { class: 'approval-content code', text: args.code.slice(0, 20000) }));
+    } else {
+      bodyEl.appendChild(el('pre', { text: prettyArgs(tc.function.arguments) }));
+    }
+    if (res) {
+      bodyEl.appendChild(el('div', { class: 'tool-label', text: t('tool.output') }));
+      var shown = out ? JSON.stringify(out, null, 2) : (res.content || '');
+      if (out && name === 'file_list' && out.tree) shown = out.tree;
+      bodyEl.appendChild(el('pre', { class: 'tool-output', text: shown.slice(0, 20000) }));
+    }
+    d.appendChild(bodyEl);
+    return d;
   }
   function prettyArgs(a) {
     if (typeof a !== 'string') return JSON.stringify(a, null, 2);
@@ -319,10 +501,17 @@
     if (ap.kind === 'mcp' || ap.kind === 'tool') {
       card.appendChild(el('div', { class: 'approval-title', text: t(ap.kind === 'mcp' ? 'approval.mcp_title' : 'approval.tool_title', { name: ap.tool_name }) }));
       if (ap.reason && ap.reason !== 'ask') card.appendChild(el('div', { class: 'approval-reason', text: t('approval.reason_' + ap.reason, { name: args.name || '', method: args.method || '' }) }));
-      if (ap.tool_name === 'file_write' && typeof args.content === 'string') {
+      if (ap.tool_name === 'file_edit' && typeof args.old_string === 'string') {
+        card.appendChild(el('div', { class: 'tool-label', text: (args.file || '') }));
+        var holder = el('div', {}, [diffView(args.old_string, args.new_string)]);
+        card.appendChild(holder);
+        loadPreview(ap, holder);
+      } else if (ap.tool_name === 'file_write' && typeof args.content === 'string') {
         var rest = Object.assign({}, args); delete rest.content;
         card.appendChild(el('pre', { text: JSON.stringify(rest, null, 2) }));
-        card.appendChild(el('pre', { class: 'approval-content', text: args.content.slice(0, 20000) }));
+        var holder2 = el('div', {}, [el('pre', { class: 'approval-content', text: args.content.slice(0, 20000) })]);
+        card.appendChild(holder2);
+        if (ap.reason === 'overwrite_existing' || ap.reason === 'append_existing') loadPreview(ap, holder2);
       } else if (ap.tool_name === 'run_python' && typeof args.code === 'string') {
         card.appendChild(el('pre', { class: 'approval-content', text: args.code.slice(0, 20000) }));
       } else card.appendChild(el('pre', { text: JSON.stringify(args, null, 2) }));
@@ -343,6 +532,90 @@
       card.appendChild(el('div', { class: 'approval-status', text: t('approval.status_' + ap.status) }));
     }
     return card;
+  }
+  // The exact change a pending file approval would make, as a unified diff against the stored file
+  function loadPreview(ap, holder) {
+    api('GET', '/api/approvals/' + ap.id + '/preview').then(function (r) {
+      if (!r || !r.diff) return;
+      holder.textContent = '';
+      holder.appendChild(el('div', { class: 'tool-label', text: t('tool.diff_against', { path: r.path || '' }) }));
+      holder.appendChild(unifiedView(r.diff));
+    }).catch(function () { /* keep the plain view */ });
+  }
+  // ---- edit / regenerate / branch / export
+  function startEdit(m) {
+    var node = $('messages').querySelector('.msg[data-id="' + m.id + '"]');
+    if (!node || node.querySelector('.edit-box')) return;
+    var ta = el('textarea', { class: 'edit-box', rows: '3', 'aria-label': t('chat.edit_message') });
+    ta.value = m.content || '';
+    var later = state.conv.messages.some(function (x) { return x.id > m.id; });
+    var save = el('button', { type: 'button', class: 'primary small', text: t('chat.save_and_send') });
+    var cancel = el('button', { type: 'button', class: 'ghost small', text: t('common.cancel') });
+    var box = el('div', { class: 'edit-wrap' }, [ta, later ? el('p', { class: 'muted small', text: t('chat.edit_replaces') }) : null, el('div', { class: 'actions' }, [cancel, save])]);
+    node.querySelector('.bubble').replaceWith(box);
+    var acts = node.querySelector('.msg-actions'); if (acts) acts.classList.add('hidden');
+    ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+    cancel.onclick = function () { rerenderMessage(m); };
+    var submit = async function () {
+      var text = ta.value.trim();
+      if (!text) return;
+      save.disabled = true;
+      try {
+        var r = await api('POST', '/api/conversations/' + state.conv.id + '/messages/' + m.id + '/rerun', { content: text });
+        await afterRerun(r.generation_id);
+      } catch (e) { save.disabled = false; fail(e); }
+    };
+    save.onclick = submit;
+    ta.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); rerenderMessage(m); }
+    });
+  }
+  async function regenerate(m) {
+    var u = userBefore(m);
+    if (!u) return;
+    try {
+      var r = await api('POST', '/api/conversations/' + state.conv.id + '/messages/' + u.id + '/rerun', {});
+      await afterRerun(r.generation_id);
+    } catch (e) { fail(e); }
+  }
+  async function afterRerun(gid) {
+    state.conv = await api('GET', '/api/conversations/' + state.conv.id);
+    setBusy('running', gid);
+    renderConversation(true);
+    attach(gid);
+  }
+  async function forkAt(m) {
+    try {
+      var c = await api('POST', '/api/conversations/' + state.conv.id + '/fork', { message_id: m.id });
+      toast(t('chat.branched'), 'ok');
+      await loadConvs();
+      openConversation(c.id);
+    } catch (e) { fail(e); }
+  }
+  function exportConv(fmt) {
+    if (!state.conv) { toast(t('chat.send_first'), 'info'); return; }
+    downloadUrl('/api/conversations/' + state.conv.id + '/export?format=' + fmt);
+  }
+  // Rough context size: about 4 characters per token for Latin text, 1 per CJK character.
+  function estimateTokens(s) {
+    s = s || '';
+    var cjk = (s.match(/[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\u3040-\u30ff]/g) || []).length;
+    return Math.ceil(cjk + (s.length - cjk) / 4);
+  }
+  function renderContext() {
+    var node = $('ctx-size');
+    if (!state.conv || !state.conv.messages.length) { show(node, false); return; }
+    var chars = 0, tokens = 0;
+    state.conv.messages.forEach(function (m) {
+      var c = (m.content || '') + (m.tool_calls ? JSON.stringify(m.tool_calls) : '');
+      chars += c.length; tokens += estimateTokens(c);
+    });
+    show(node, true);
+    var trimmed = chars > (state.status && state.status.history_chars || 200000);
+    node.textContent = t('chat.context_tokens', { n: tokens >= 1000 ? (tokens / 1000).toFixed(1) + 'k' : tokens });
+    node.classList.toggle('warn', trimmed);
+    node.title = trimmed ? t('chat.context_trimmed') : t('chat.context_hint');
   }
   function isGate(ap) { return ap.kind === 'mcp' || ap.kind === 'tool'; }
   async function decide(ap, approve, card) {
@@ -401,7 +674,7 @@
       renderConversation();
     });
     on('message', function (d) { upsertMessage(d.message); });
-    on('message_end', function (d) { delete streamQueue[d.message.id]; upsertMessage(d.message); });
+    on('message_end', function (d) { delete streamQueue[d.message.id]; if (state.toolArgs) delete state.toolArgs[d.message.id]; upsertMessage(d.message); });
     on('delta', function (d) {
       var m = findMessage(d.message_id);
       if (!m) return;
@@ -415,8 +688,23 @@
     on('todos', function (d) { if (state.conv) { state.conv.todos = d.todos; renderTodos(); } });
     on('files_changed', function () { filesChanged(); });
     on('approval', function (d) { state.conv.approvals.push(d.approval); var m = findMessage(d.approval.message_id); if (m) rerenderMessage(m); });
-    on('tool_running', function (d) { toast(t('tool.running', { name: d.name }), 'info'); });
+    on('tool_running', function (d) { var p = callOwner(d.tool_call_id); if (p) { var c = $('messages').querySelector('.tool-card[data-call="' + d.tool_call_id + '"]'); if (c) { c.className = c.className.replace(/\b(cancelled|waiting)\b/, 'running'); } } });
+    on('tool_args', function (d) {
+      state.toolArgs = state.toolArgs || {};
+      state.toolArgs[d.message_id] = { name: d.name, length: d.length };
+      var m = findMessage(d.message_id); if (!m) return;
+      var node = $('messages').querySelector('.msg[data-id="' + m.id + '"]');
+      var prep = node && node.querySelector('.tool-card.preparing span:last-child');
+      if (prep) prep.textContent = t('tool.preparing', { name: d.name || '', n: d.length });
+      else rerenderMessage(m);
+    });
+    on('retrying', function (d) {
+      var banner = $('banner');
+      banner.textContent = t('gen.retrying', { attempt: d.attempt, max: d.max, s: Math.round(d.wait), reason: d.reason });
+      banner.className = 'banner warn';
+    });
     on('status', function (d) { setBusy(d.status, gid); });
+    on('delta', function () { var b = $('banner'); if (b.className.indexOf('warn') >= 0 && state.genStatus === 'running') b.className = 'banner hidden'; });
     on('done', function (d) {
       es.close(); if (state.es === es) state.es = null;
       setBusy(d.status, gid);
@@ -436,18 +724,35 @@
       state.conv.messages.push(msg);
       var box = $('messages');
       if (box.querySelector('.welcome')) { renderConversation(); return; }
-      var fresh = renderMessage(msg, approvalMap());
-      if (msg.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(msg, approvalMap()));
+      var results = resultsMap();
+      var fresh = renderMessage(msg, approvalMap(), results);
+      if (msg.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(msg, approvalMap(), results));
       box.appendChild(fresh);
+      if (msg.role === 'tool') { var parent = callOwner(msg.tool_call_id); if (parent) rerenderMessage(parent); }
+      else if (msg.role === 'assistant') refreshPrevTurn(msg);
       scrollBottom(false);
+    }
+    renderContext();
+  }
+  function callOwner(callId) {
+    return callId && state.conv.messages.find(function (m) { return (m.tool_calls || []).some(function (tc) { return tc.id === callId; }); });
+  }
+  // a new assistant message moves "Regenerate" off the previous one of the same turn
+  function refreshPrevTurn(msg) {
+    var msgs = state.conv.messages;
+    for (var i = msgs.length - 2; i >= 0; i--) {
+      if (msgs[i].role === 'user') return;
+      if (msgs[i].role === 'assistant') { rerenderMessage(msgs[i]); return; }
     }
   }
   function approvalMap() { var m = {}; (state.conv.approvals || []).forEach(function (a) { m[a.tool_call_id] = a; }); return m; }
   function rerenderMessage(m) {
     delete streamQueue[m.id]; delete streamCache[m.id];
     var node = $('messages').querySelector('.msg[data-id="' + m.id + '"]');
-    var fresh = renderMessage(m, approvalMap());
-    if (m.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(m, approvalMap()));
+    if (!node && state.conv.messages.indexOf(m) < (state.renderFrom || 0)) return; // not rendered yet
+    var results = resultsMap();
+    var fresh = renderMessage(m, approvalMap(), results);
+    if (m.status !== 'streaming') fresh.setAttribute('data-sig', msgSig(m, approvalMap(), results));
     if (node) node.replaceWith(fresh); else $('messages').appendChild(fresh);
     scrollBottom(false);
   }
@@ -546,12 +851,26 @@
   async function openAttach() {
     if (!state.conv) { toast(t('chat.send_first'), 'info'); return; }
     if (!state.status || !state.status.storage) { toast(t('err.storage.not_configured'), 'error'); return; }
-    try { state.files = await api('GET', '/api/files'); } catch (e) { fail(e); return; }
+    try {
+      var p = projectById(state.conv.project_id);
+      var lists = await Promise.all([
+        p ? api('GET', '/api/files?project=' + encodeURIComponent(p.id)) : Promise.resolve([]),
+        !p || p.use_global_files ? api('GET', '/api/files?project=global') : Promise.resolve([])
+      ]);
+      state.files = lists[0].concat(lists[1]);
+    } catch (e) { fail(e); return; }
+    $('attach-filter').value = '';
+    drawAttachList();
+    $('attach-dialog').showModal();
+    $('attach-filter').focus();
+  }
+  function drawAttachList() {
     var ul = $('attach-list'); ul.textContent = '';
+    var q = $('attach-filter').value.trim().toLowerCase();
     var attached = (state.conv.files || []).map(function (f) { return f.id; });
-    var usable = state.files.filter(function (f) { return f.status === 'ready'; });
+    var usable = state.files.filter(function (f) { return f.status === 'ready' && (!q || joinPath(f.path, f.filename).toLowerCase().indexOf(q) >= 0); });
     show($('attach-empty'), usable.length === 0);
-    usable.forEach(function (f) {
+    usable.slice(0, 300).forEach(function (f) {
       var cb = el('input', { type: 'checkbox' });
       cb.checked = attached.indexOf(f.id) >= 0;
       cb.addEventListener('change', async function () {
@@ -562,9 +881,10 @@
           renderAttached();
         } catch (e) { fail(e); cb.checked = !cb.checked; }
       });
-      ul.appendChild(el('li', {}, [el('label', { class: 'check' }, [cb, el('span', { text: f.filename })])]));
+      var label = [el('span', { class: 'attach-path muted', text: f.path ? f.path + '/' : '' }), el('span', { text: f.filename })];
+      if (state.conv.project_id && !f.project_id) label.push(el('span', { class: 'badge small', text: t('files.scope_global_short') }));
+      ul.appendChild(el('li', {}, [el('label', { class: 'check' }, [cb, el('span', { class: 'attach-name' }, label)])]));
     });
-    $('attach-dialog').showModal();
   }
   async function detachFile(fid) {
     try { state.conv.files = await api('DELETE', '/api/conversations/' + state.conv.id + '/files/' + fid); renderAttached(); }
@@ -834,65 +1154,351 @@
     try { await api('POST', '/api/memories', { content: v }); $('memory-input').value = ''; renderMemory(); } catch (e) { fail(e); }
   }
 
-  // files
-  var filePoll = null;
+  // ------------------------------------------------------------------ file browser (folders)
+  // One component for Settings > Files (any scope) and the project dialog (that project's scope).
+  var DND_TYPE = 'application/x-lanternkeep-item';
+  function joinPath(a, b) { return a ? (b ? a + '/' + b : a) : b; }
+  function parentPath(p) { var i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); }
+  function baseName(p) { var i = p.lastIndexOf('/'); return i < 0 ? p : p.slice(i + 1); }
+  function within(p, folder) { return !folder || p === folder || p.indexOf(folder + '/') === 0; }
+  function scopeLabel(scope) {
+    if (!scope || scope === 'global') return t('files.scope_global_short');
+    var p = projectById(scope); return p ? p.name : scope;
+  }
+  function downloadUrl(url) {
+    var a = el('a', { href: url, download: '' }); document.body.appendChild(a); a.click(); a.remove();
+  }
+  function zipUrl(scope, path) {
+    return '/api/files/zip?scope=' + encodeURIComponent(scope || 'global') + (path ? '&path=' + encodeURIComponent(path) : '');
+  }
+  var browsers = [];
+  function createFileBrowser(root, getScope) {
+    var fb = { root: root, cwd: '', data: { folders: [], files: [] }, open: {}, poll: null, busy: false };
+    var fileInput = el('input', { type: 'file', multiple: '', class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true' });
+    var dirInput = el('input', { type: 'file', multiple: '', webkitdirectory: '', class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true' });
+    fileInput.addEventListener('change', function () { uploadList(Array.prototype.map.call(fileInput.files, function (f) { return { file: f, rel: f.name }; }), fb.cwd, []).then(function () { fileInput.value = ''; }); });
+    dirInput.addEventListener('change', function () { uploadList(Array.prototype.map.call(dirInput.files, function (f) { return { file: f, rel: f.webkitRelativePath || f.name }; }), fb.cwd, []).then(function () { dirInput.value = ''; }); });
+    var status = el('p', { class: 'muted small fb-status', role: 'status', 'aria-live': 'polite' });
+
+    function scope() { return getScope() || 'global'; }
+    function projectIdOf() { var s = scope(); return s === 'global' ? null : s; }
+    function folderSet() { var s = {}; fb.data.folders.forEach(function (d) { s[d] = true; }); return s; }
+
+    async function load() {
+      clearTimeout(fb.poll);
+      if (!state.status || !state.status.storage) { fb.data = { folders: [], files: [] }; render(); return; }
+      fb.data = await api('GET', '/api/files/tree?scope=' + encodeURIComponent(scope()));
+      if (fb.cwd && !folderSet()[fb.cwd]) fb.cwd = '';
+      render();
+      if (fb.data.files.some(function (f) { return f.status === 'processing'; }) && document.body.contains(root))
+        fb.poll = setTimeout(function () { if (root.offsetParent !== null) load().catch(fail); }, 2000);
+    }
+    function go(path) { fb.cwd = path; var p = path; while (p) { fb.open[p] = true; p = parentPath(p); } render(); }
+
+    // ---- drag and drop
+    function dragSource(node, item) {
+      node.setAttribute('draggable', 'true');
+      node.addEventListener('dragstart', function (e) { e.dataTransfer.setData(DND_TYPE, JSON.stringify(item)); e.dataTransfer.effectAllowed = 'move'; });
+    }
+    function dropTarget(node, folder) {
+      node.addEventListener('dragover', function (e) {
+        var types = Array.prototype.slice.call(e.dataTransfer.types || []);
+        if (types.indexOf(DND_TYPE) >= 0 || types.indexOf('Files') >= 0) { e.preventDefault(); e.stopPropagation(); node.classList.add('drop-on'); }
+      });
+      node.addEventListener('dragleave', function () { node.classList.remove('drop-on'); });
+      node.addEventListener('drop', function (e) {
+        node.classList.remove('drop-on');
+        e.preventDefault(); e.stopPropagation();
+        var raw = e.dataTransfer.getData(DND_TYPE);
+        if (raw) { var it = JSON.parse(raw); moveItem(it, folder).catch(fail); return; }
+        dropFromOs(e.dataTransfer, folder).catch(fail);
+      });
+    }
+    async function moveItem(it, folder) {
+      if (it.kind === 'file') {
+        var f = fb.data.files.find(function (x) { return x.id === it.id; });
+        if (!f || f.path === folder) return;
+        await api('PATCH', '/api/files/' + it.id, { path: folder });
+      } else {
+        if (it.path === folder || parentPath(it.path) === folder) return;
+        if (within(folder, it.path)) { toast(t('err.files.move_into_itself'), 'error'); return; }
+        await api('PATCH', '/api/folders', { scope: scope(), path: it.path, new_path: joinPath(folder, baseName(it.path)) });
+      }
+      toast(t('fb.moved'), 'ok');
+      await load();
+    }
+    async function readAllEntries(reader) {
+      var out = [];
+      for (;;) {
+        var batch = await new Promise(function (res, rej) { reader.readEntries(res, rej); });
+        if (!batch.length) return out;
+        out = out.concat(batch);
+      }
+    }
+    async function walkEntry(entry, prefix, files, dirs) {
+      if (entry.isFile) {
+        var f = await new Promise(function (res, rej) { entry.file(res, rej); });
+        files.push({ file: f, rel: joinPath(prefix, f.name) });
+      } else if (entry.isDirectory) {
+        var here = joinPath(prefix, entry.name);
+        var kids = await readAllEntries(entry.createReader());
+        if (!kids.length) dirs.push(here);
+        for (var i = 0; i < kids.length; i++) await walkEntry(kids[i], here, files, dirs);
+      }
+    }
+    async function dropFromOs(dt, folder) {
+      var items = Array.prototype.slice.call(dt.items || []);
+      var entries = items.map(function (i) { return i.webkitGetAsEntry ? i.webkitGetAsEntry() : null; }).filter(Boolean);
+      var files = [], dirs = [];
+      if (entries.length) { for (var i = 0; i < entries.length; i++) await walkEntry(entries[i], '', files, dirs); }
+      else Array.prototype.forEach.call(dt.files || [], function (f) { files.push({ file: f, rel: f.name }); });
+      await uploadList(files, folder, dirs);
+    }
+
+    // ---- uploads (sequential: bounded memory on small servers, clear progress)
+    async function uploadList(list, folder, emptyDirs) {
+      if (!list.length && !emptyDirs.length) return;
+      var max = state.status ? state.status.max_upload_mb * 1048576 : Infinity;
+      var tooBig = list.filter(function (x) { return x.file.size > max; });
+      var ok = list.filter(function (x) { return x.file.size <= max && x.file.size > 0; });
+      var failed = 0;
+      fb.busy = true;
+      try {
+        for (var d = 0; d < emptyDirs.length; d++) {
+          try { await api('POST', '/api/folders', { scope: scope(), path: joinPath(folder, emptyDirs[d]) }); } catch (e) { failed++; }
+        }
+        for (var i = 0; i < ok.length; i++) {
+          status.textContent = t('fb.uploading', { n: i + 1, total: ok.length, name: ok[i].rel });
+          var fd = new FormData();
+          fd.append('file', ok[i].file, ok[i].file.name);
+          fd.append('relpath', ok[i].rel);
+          fd.append('folder', folder);
+          if (projectIdOf()) fd.append('project_id', projectIdOf());
+          try { await api('POST', '/api/files', fd, true); } catch (e) { failed++; toast(ok[i].rel + ': ' + e.message, 'error'); }
+        }
+      } finally { fb.busy = false; }
+      status.textContent = '';
+      if (tooBig.length) toast(t('fb.skipped_large', { n: tooBig.length, max_mb: state.status.max_upload_mb }), 'error');
+      else if (!failed && ok.length) toast(t('fb.uploaded', { n: ok.length }), 'ok');
+      await load();
+      afterChange();
+    }
+
+    // ---- actions
+    async function newFolder() {
+      var name = prompt(t('fb.new_folder_prompt'));
+      if (!name || !name.trim()) return;
+      try { await api('POST', '/api/folders', { scope: scope(), path: joinPath(fb.cwd, name.trim()) }); await load(); } catch (e) { fail(e); }
+    }
+    async function renameFile(f) {
+      var name = prompt(t('fb.rename_prompt'), f.filename);
+      if (!name || name.trim() === f.filename) return;
+      try { await api('PATCH', '/api/files/' + f.id, { filename: name.trim() }); await load(); } catch (e) { fail(e); }
+    }
+    async function renameFolder(path) {
+      var name = prompt(t('fb.rename_prompt'), baseName(path));
+      if (!name || name.trim() === baseName(path)) return;
+      var dest = joinPath(parentPath(path), name.trim());
+      try {
+        await api('PATCH', '/api/folders', { scope: scope(), path: path, new_path: dest });
+        if (within(fb.cwd, path)) fb.cwd = dest + fb.cwd.slice(path.length);
+        await load();
+      } catch (e) { fail(e); }
+    }
+    async function deleteFile(f) {
+      if (!confirm(t('files.delete_confirm', { name: joinPath(f.path, f.filename) }))) return;
+      try { await api('DELETE', '/api/files/' + f.id); await load(); afterChange(); } catch (e) { fail(e); }
+    }
+    async function deleteFolder(path) {
+      var nf = fb.data.files.filter(function (f) { return within(f.path, path); }).length;
+      var nd = fb.data.folders.filter(function (d) { return d !== path && within(d, path); }).length;
+      if (!confirm(t('fb.delete_folder_confirm', { name: path, files: nf, folders: nd }))) return;
+      try {
+        await api('DELETE', '/api/folders?scope=' + encodeURIComponent(scope()) + '&path=' + encodeURIComponent(path));
+        if (within(fb.cwd, path)) fb.cwd = parentPath(path);
+        await load(); afterChange();
+      } catch (e) { fail(e); }
+    }
+    function moveDialog(item) {
+      var dlg = $('move-dialog');
+      var isFile = item.kind === 'file';
+      $('mv-heading').textContent = t(isFile ? 'fb.move_file_title' : 'fb.move_folder_title', { name: isFile ? item.file.filename : baseName(item.path) });
+      var scopeSel = $('mv-scope');
+      show($('mv-scope-row'), isFile);
+      scopeSel.textContent = '';
+      scopeSel.appendChild(el('option', { value: 'global', text: t('files.scope_global_short') }));
+      state.projects.forEach(function (p) { scopeSel.appendChild(el('option', { value: p.id, text: p.name })); });
+      scopeSel.value = scope();
+      var list = $('mv-folders');
+      async function fill() {
+        var data = scopeSel.value === scope() ? fb.data : await api('GET', '/api/files/tree?scope=' + encodeURIComponent(scopeSel.value));
+        list.textContent = '';
+        var current = isFile ? (scopeSel.value === scope() ? item.file.path : null) : parentPath(item.path);
+        [''].concat(data.folders).forEach(function (d) {
+          if (!isFile && within(d, item.path)) return;
+          var rb = el('input', { type: 'radio', name: 'mv-folder', value: d });
+          if (d === (current === null ? '' : current)) rb.checked = true;
+          var depth = d ? d.split('/').length : 0;
+          list.appendChild(el('li', { style: 'padding-left:' + (depth * 16) + 'px' }, [el('label', { class: 'check' }, [rb,
+            el('span', { class: 'fb-icon folder', 'aria-hidden': 'true' }), el('span', { text: d ? baseName(d) : t('fb.root') })])]));
+        });
+      }
+      scopeSel.onchange = function () { fill().catch(fail); };
+      $('mv-form').onsubmit = async function (ev) {
+        ev.preventDefault();
+        if (!ev.submitter || ev.submitter.value !== 'move') { dlg.close(); return; }
+        var picked = list.querySelector('input[name=mv-folder]:checked');
+        var dest = picked ? picked.value : '';
+        try {
+          if (isFile) {
+            var body = { path: dest };
+            if (scopeSel.value !== scope()) body.project_id = scopeSel.value === 'global' ? null : scopeSel.value;
+            await api('PATCH', '/api/files/' + item.file.id, body);
+          } else {
+            await api('PATCH', '/api/folders', { scope: scope(), path: item.path, new_path: joinPath(dest, baseName(item.path)) });
+          }
+          dlg.close(); toast(t('fb.moved'), 'ok');
+          await loadProjects(); await load(); afterChange();
+        } catch (e) { fail(e); }
+      };
+      fill().then(function () { dlg.showModal(); }).catch(fail);
+    }
+    function afterChange() { browsers.forEach(function (b) { if (b !== fb.api && b.visible()) b.load().catch(function () {}); }); }
+
+    // ---- render
+    function iconBtn(label, glyph, fn, cls) {
+      return el('button', { type: 'button', class: 'icon-btn small' + (cls ? ' ' + cls : ''), title: label, 'aria-label': label, text: glyph, onclick: function (e) { e.stopPropagation(); fn(); } });
+    }
+    function menu(label, items) {
+      var d = el('details', { class: 'menu' });
+      d.appendChild(el('summary', { class: 'button ghost small', text: label }));
+      var ul = el('div', { class: 'menu-list', role: 'menu' });
+      items.forEach(function (it) {
+        ul.appendChild(el('button', { type: 'button', role: 'menuitem', class: 'menu-item', text: it[0], onclick: function () { d.open = false; it[1](); } }));
+      });
+      d.appendChild(ul);
+      return d;
+    }
+    function render() {
+      root.textContent = '';
+      var storage = state.status && state.status.storage;
+      if (!storage) { root.appendChild(el('p', { class: 'muted small', text: t('err.storage.not_configured') })); return; }
+      var bar = el('div', { class: 'fb-toolbar' });
+      var crumbs = el('nav', { class: 'fb-crumbs', 'aria-label': t('fb.path') });
+      var rootBtn = el('button', { type: 'button', class: 'crumb', text: scopeLabel(scope()), onclick: function () { go(''); } });
+      dropTarget(rootBtn, ''); crumbs.appendChild(rootBtn);
+      var acc = '';
+      (fb.cwd ? fb.cwd.split('/') : []).forEach(function (seg) {
+        acc = joinPath(acc, seg);
+        var p = acc;
+        crumbs.appendChild(el('span', { class: 'crumb-sep', text: '/', 'aria-hidden': 'true' }));
+        var b = el('button', { type: 'button', class: 'crumb', text: seg, onclick: function () { go(p); } });
+        if (p === fb.cwd) b.setAttribute('aria-current', 'page');
+        dropTarget(b, p); crumbs.appendChild(b);
+      });
+      bar.appendChild(crumbs);
+      bar.appendChild(el('span', { class: 'grow' }));
+      bar.appendChild(el('button', { type: 'button', class: 'ghost small', text: t('fb.new_folder'), onclick: newFolder }));
+      bar.appendChild(menu(t('fb.upload'), [[t('fb.upload_files'), function () { fileInput.click(); }], [t('fb.upload_folder'), function () { dirInput.click(); }]]));
+      var dl = [[fb.cwd ? t('fb.zip_this_folder', { name: baseName(fb.cwd) }) : t('fb.zip_all', { name: scopeLabel(scope()) }), function () { downloadUrl(zipUrl(scope(), fb.cwd)); }]];
+      if (fb.cwd) dl.push([t('fb.zip_all', { name: scopeLabel(scope()) }), function () { downloadUrl(zipUrl(scope(), '')); }]);
+      bar.appendChild(menu(t('fb.download'), dl));
+      root.appendChild(bar);
+      var body = el('div', { class: 'fb-body' });
+      // tree
+      var tree = el('ul', { class: 'fb-tree', role: 'tree', 'aria-label': t('fb.folders') });
+      function treeNode(path, depth) {
+        var kids = fb.data.folders.filter(function (d) { return parentPath(d) === path; });
+        var li = el('li', { role: 'treeitem', 'aria-expanded': kids.length ? String(!!fb.open[path] || !path) : null });
+        var row = el('div', { class: 'tree-row' + (path === fb.cwd ? ' current' : ''), style: 'padding-left:' + (depth * 14 + 4) + 'px' });
+        var caret = el('button', { type: 'button', class: 'tree-caret', 'aria-label': t('fb.toggle'), text: kids.length ? ((fb.open[path] || !path) ? '\u25BE' : '\u25B8') : '' });
+        if (kids.length && path) caret.addEventListener('click', function () { fb.open[path] = !fb.open[path]; render(); });
+        else caret.disabled = true;
+        var label = el('button', { type: 'button', class: 'tree-label', text: path ? baseName(path) : scopeLabel(scope()), title: path || scopeLabel(scope()), onclick: function () { go(path); } });
+        row.appendChild(caret); row.appendChild(label);
+        if (path) dragSource(row, { kind: 'folder', path: path });
+        dropTarget(row, path);
+        li.appendChild(row);
+        if (kids.length && (fb.open[path] || !path)) {
+          var ul = el('ul', { role: 'group' });
+          kids.forEach(function (k) { ul.appendChild(treeNode(k, depth + 1)); });
+          li.appendChild(ul);
+        }
+        return li;
+      }
+      tree.appendChild(treeNode('', 0));
+      body.appendChild(tree);
+      // listing of the current folder
+      var list = el('div', { class: 'fb-list' });
+      dropTarget(list, fb.cwd);
+      var ul = el('ul', { class: 'item-list fb-items' });
+      var dirs = fb.data.folders.filter(function (d) { return parentPath(d) === fb.cwd; });
+      var files = fb.data.files.filter(function (f) { return f.path === fb.cwd; });
+      if (fb.cwd) {
+        var up = el('li', { class: 'item fb-row fb-up' }, [el('button', { type: 'button', class: 'fb-name', text: '\u2191 ' + t('fb.up'), onclick: function () { go(parentPath(fb.cwd)); } })]);
+        dropTarget(up, parentPath(fb.cwd)); ul.appendChild(up);
+      }
+      dirs.forEach(function (d) {
+        var n = fb.data.files.filter(function (f) { return within(f.path, d); }).length;
+        var li = el('li', { class: 'item fb-row folder' }, [
+          el('button', { type: 'button', class: 'fb-name', onclick: function () { go(d); } }, [el('span', { class: 'fb-icon folder', 'aria-hidden': 'true' }), el('span', { class: 'fb-label', text: baseName(d) })]),
+          el('span', { class: 'muted small fb-meta', text: t('fb.items', { n: n }) }),
+          iconBtn(t('fb.download_zip'), '\u2B07', function () { downloadUrl(zipUrl(scope(), d)); }),
+          iconBtn(t('common.rename'), '\u270E', function () { renameFolder(d); }),
+          iconBtn(t('fb.move'), '\u21C4', function () { moveDialog({ kind: 'folder', path: d }); }),
+          iconBtn(t('common.delete'), '\u2715', function () { deleteFolder(d); }, 'danger-text')
+        ]);
+        li.setAttribute('data-folder', d);
+        dragSource(li, { kind: 'folder', path: d }); dropTarget(li, d);
+        ul.appendChild(li);
+      });
+      files.forEach(function (f) {
+        var info = t('files.status_' + f.status) + ' \u00b7 ' + fmtSize(f.size) + ' \u00b7 ' + fmtDate(f.updated_at || f.created_at);
+        var li = el('li', { class: 'item fb-row file' + (f.status === 'processing' ? ' processing' : '') }, [
+          el('div', { class: 'fb-name static' }, [el('span', { class: 'fb-icon file', 'aria-hidden': 'true' }),
+            el('span', { class: 'fb-label', text: f.filename, title: t('files.chunks', { n: f.chunks, e: f.embedded }) })]),
+          el('span', { class: 'muted small fb-meta', text: info }),
+          iconBtn(t('files.download'), '\u2B07', function () { downloadUrl('/api/files/' + f.id + '/content'); }),
+          iconBtn(t('common.rename'), '\u270E', function () { renameFile(f); }),
+          iconBtn(t('fb.move'), '\u21C4', function () { moveDialog({ kind: 'file', file: f }); }),
+          iconBtn(t('common.delete'), '\u2715', function () { deleteFile(f); }, 'danger-text')
+        ]);
+        li.setAttribute('data-file', f.id);
+        dragSource(li, { kind: 'file', id: f.id });
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+      if (!dirs.length && !files.length) list.appendChild(el('p', { class: 'muted small fb-empty', text: t(fb.cwd ? 'fb.empty_folder' : 'fb.empty_scope') }));
+      list.appendChild(el('p', { class: 'muted small fb-hint', text: t('fb.drop_hint') }));
+      body.appendChild(list);
+      root.appendChild(body);
+      root.appendChild(status);
+      root.appendChild(fileInput); root.appendChild(dirInput);
+    }
+    fb.api = { load: load, go: go, visible: function () { return root.offsetParent !== null; }, state: fb, render: render,
+      reset: function () { fb.cwd = ''; fb.open = {}; } };
+    browsers.push(fb.api);
+    return fb.api;
+  }
+
+  // Settings > Files: one browser, scope chosen above it
+  var settingsBrowser = null;
   async function renderFiles() {
     var enabled = state.status && state.status.storage;
     show($('files-disabled'), !enabled);
-    $('upload-form').querySelectorAll('input,button').forEach(function (x) { x.disabled = !enabled; });
     $('files-hint').textContent = t('files.hint', { mb: state.status ? state.status.max_upload_mb : '' });
-    var prevScope = $('upload-scope').value;
+    var sel = $('files-scope');
+    var prev = sel.value || state.filesScope || 'global';
     await loadProjects();
-    scopeOptions($('upload-scope'), prevScope);
-    var list = enabled ? await api('GET', '/api/files') : [];
-    var ul = $('file-list'); ul.textContent = '';
-    show($('file-empty'), list.length === 0);
-    var processing = false;
-    list.forEach(function (f) {
-      if (f.status === 'processing') processing = true;
-      var info = t('files.status_' + f.status) + ' · ' + fmtSize(f.size) + ' · ' + t('files.chunks', { n: f.chunks, e: f.embedded }) + ' · ' + fmtDate(f.created_at);
-      var mv = el('select', { class: 'scope-select small', 'aria-label': t('files.scope'), title: t('files.scope') });
-      scopeOptions(mv, f.project_id || '', true);
-      mv.addEventListener('change', async function () {
-        try { await api('PATCH', '/api/files/' + f.id, { project_id: mv.value || null }); toast(t('files.moved'), 'ok'); await loadProjects(); renderConvList(); }
-        catch (e) { fail(e); scopeOptions(mv, f.project_id || '', true); }
-      });
-      ul.appendChild(el('li', { class: 'item' }, [
-        el('div', { class: 'grow' }, [el('div', { text: f.filename }), el('div', { class: 'muted small', text: info })]),
-        mv,
-        el('button', { class: 'ghost small', text: t('files.download'), onclick: async function () {
-          try { var r = await api('GET', '/api/files/' + f.id + '/download'); window.open(r.url, '_blank', 'noopener'); } catch (e) { fail(e); }
-        } }),
-        el('button', { class: 'danger small', text: t('common.delete'), onclick: async function () {
-          if (!confirm(t('files.delete_confirm', { name: f.filename }))) return;
-          try { await api('DELETE', '/api/files/' + f.id); renderFiles(); } catch (e) { fail(e); }
-        } })
-      ]));
-    });
-    clearTimeout(filePoll);
-    if (processing && $('settings-dialog').open && currentTab === 'files') filePoll = setTimeout(function () { renderFiles().catch(fail); }, 2000);
+    sel.textContent = '';
+    sel.appendChild(el('option', { value: 'global', text: t('files.scope_global') }));
+    state.projects.forEach(function (p) { sel.appendChild(el('option', { value: p.id, text: t('files.scope_project', { name: p.name }) })); });
+    sel.value = projectById(prev) || prev === 'global' ? prev : 'global';
+    state.filesScope = sel.value;
+    if (!settingsBrowser) settingsBrowser = createFileBrowser($('files-browser'), function () { return $('files-scope').value; });
+    await settingsBrowser.load();
   }
-  async function submitUpload(ev) {
-    ev.preventDefault();
-    var input = $('upload-input');
-    if (!input.files.length) return;
-    var f = input.files[0];
-    if (state.status && f.size > state.status.max_upload_mb * 1048576) { toast(t('err.files.too_large', { max_mb: state.status.max_upload_mb }), 'error'); return; }
-    var fd = new FormData(); fd.append('file', f);
-    if ($('upload-scope').value) fd.append('project_id', $('upload-scope').value);
-    $('upload-status').textContent = t('files.uploading', { name: f.name });
-    try { await api('POST', '/api/files', fd, true); input.value = ''; input.dispatchEvent(new Event('lanternkeep:cleared')); $('upload-status').textContent = ''; renderFiles(); }
-    catch (e) { $('upload-status').textContent = ''; fail(e); }
-  }
-  function scopeOptions(select, selected, short) {
-    select.textContent = '';
-    select.appendChild(el('option', { value: '', text: t(short ? 'files.scope_global_short' : 'files.scope_global') }));
-    state.projects.forEach(function (p) {
-      var o = el('option', { value: p.id, text: short ? p.name : t('files.scope_project', { name: p.name }) });
-      if (p.id === selected) o.selected = true;
-      select.appendChild(o);
-    });
-  }
+
 
   // skills
   async function renderSkills() {
@@ -990,7 +1596,7 @@
     show($('pj-delete'), !!p);
     try { await loadCatalog(); } catch (e) { fail(e); return; }
     projectPermGetter = buildPermEditor($('pj-perm-box'), p ? p.tool_permissions : {}, true);
-    $('pj-unattended').value = (p && p.unattended_approval) || 'deny';
+    $('pj-unattended').value = (p && p.unattended_approval) || 'allow';
     $('pj-perm-details').open = false;
     await Promise.all([renderProjectFiles(p), renderProjectTasks(p)]);
     $('project-dialog').showModal();
@@ -1001,35 +1607,15 @@
     $('pj-skill-list').classList.toggle('disabled', !custom);
     $('pj-skill-list').querySelectorAll('input').forEach(function (x) { x.disabled = !custom; });
   }
+  var projectBrowser = null;
   async function renderProjectFiles(p) {
-    var ul = $('pj-file-list'); ul.textContent = '';
     var storage = state.status && state.status.storage;
-    show($('pj-upload-row'), !!p && storage);
     $('pj-files-hint').textContent = !storage ? t('err.storage.not_configured') : (p ? t('projects.files_hint') : t('projects.files_after_create'));
+    show($('pj-files-browser'), !!p && !!storage);
     if (!p || !storage) return;
-    var list = await api('GET', '/api/files?project=' + encodeURIComponent(p.id));
-    if (!list.length) ul.appendChild(el('li', { class: 'muted small', text: t('files.empty') }));
-    list.forEach(function (f) {
-      ul.appendChild(el('li', { class: 'item' }, [
-        el('div', { class: 'grow' }, [el('span', { text: f.filename }), el('span', { class: 'muted small', text: ' \u00b7 ' + t('files.status_' + f.status) + ' \u00b7 ' + fmtSize(f.size) })]),
-        el('button', { type: 'button', class: 'ghost small', text: t('projects.make_global'), onclick: async function () {
-          try { await api('PATCH', '/api/files/' + f.id, { project_id: null }); toast(t('files.moved'), 'ok'); await loadProjects(); renderProjectFiles(p); } catch (e) { fail(e); }
-        } })
-      ]));
-    });
-  }
-  async function uploadProjectFile() {
-    var pid = $('pj-id').value;
-    var input = $('pj-upload-input');
-    if (!pid || !input.files.length) return;
-    var f = input.files[0];
-    if (state.status && f.size > state.status.max_upload_mb * 1048576) { toast(t('err.files.too_large', { max_mb: state.status.max_upload_mb }), 'error'); return; }
-    var fd = new FormData(); fd.append('file', f); fd.append('project_id', pid);
-    try {
-      await api('POST', '/api/files', fd, true);
-      input.value = ''; input.dispatchEvent(new Event('lanternkeep:cleared'));
-      await loadProjects(); renderProjectFiles(projectById(pid));
-    } catch (e) { fail(e); }
+    if (!projectBrowser) projectBrowser = createFileBrowser($('pj-files-browser'), function () { return $('pj-id').value || 'global'; });
+    projectBrowser.reset();
+    await projectBrowser.load();
   }
   async function submitProject(ev) {
     ev.preventDefault();
@@ -1129,8 +1715,7 @@
     bar.appendChild(det);
   }
   function filesChanged() {
-    if ($('settings-dialog').open && currentTab === 'files') renderFiles().catch(fail);
-    if ($('project-dialog').open && $('pj-id').value) renderProjectFiles(projectById($('pj-id').value)).catch(fail);
+    browsers.forEach(function (b) { if (b.visible() && !b.state.busy) b.load().catch(fail); });
   }
 
   // ------------------------------------------------------------------ theme
@@ -1242,7 +1827,7 @@
   async function renderTools() {
     await Promise.all([loadCatalog(), loadSettings()]);
     globalPermGetter = buildPermEditor($('perm-global'), catalog.permissions, false);
-    $('s-unattended').value = catalog.unattended_approval || 'deny';
+    $('s-unattended').value = catalog.unattended_approval || 'allow';
     $('s-py-timeout').value = state.settings.run_python_timeout;
     $('s-py-mem').value = state.settings.run_python_memory_mb;
   }
@@ -1266,9 +1851,14 @@
     if (sc.type === 'daily') return t('tasks.daily_at', { time: sc.time, tz: tk.timezone });
     return t('tasks.cron_desc', { expr: sc.expr, tz: tk.timezone });
   }
+  function taskPolicyText(tk) {
+    var pol = tk.approval_policy && tk.approval_policy !== 'inherit' ? tk.approval_policy : null;
+    if (!pol) { var p = projectById(tk.project_id); pol = p ? p.unattended_approval : (state.settings && state.settings.unattended_approval); }
+    return t('tasks.policy_short_' + (pol || 'allow')) + (tk.approval_policy && tk.approval_policy !== 'inherit' ? '' : ' ' + t('tasks.policy_inherited'));
+  }
   function taskStatus(st) { return st ? t('tasks.status_' + st) : t('tasks.never_run'); }
   async function renderTasks() {
-    await Promise.all([loadProjects(), loadModels()]);
+    await Promise.all([loadProjects(), loadModels(), loadSettings()]);
     var filter = $('task-filter');
     var prev = filter.value || state.taskFilter || '';
     filter.textContent = '';
@@ -1289,7 +1879,7 @@
         el('span', { class: 'row tight' }, [el('strong', { text: tk.name }), el('span', { class: 'badge', text: p ? p.name : t('tasks.no_project') })]),
         el('label', { class: 'check small' }, [toggle, el('span', { text: t('tasks.enabled') })])
       ]));
-      card.appendChild(el('div', { class: 'small' }, [document.createTextNode(describeSchedule(tk))]));
+      card.appendChild(el('div', { class: 'small' }, [document.createTextNode(describeSchedule(tk) + ' \u00b7 ' + taskPolicyText(tk))]));
       card.appendChild(el('div', { class: 'muted small' }, [document.createTextNode(
         t('tasks.next_run', { time: tk.next_run_at && tk.enabled ? fmtDate(tk.next_run_at) : t('tasks.none') }) + ' \u00b7 ' +
         t('tasks.last_status', { status: taskStatus(tk.last_status) }) + (tk.last_run_at ? ' \u00b7 ' + fmtDate(tk.last_run_at) : ''))]));
@@ -1347,7 +1937,7 @@
     var sc = tk.schedule || {};
     $('tk-type').value = sc.type || TASK_TYPES[0];
     $('tk-minutes').value = sc.minutes || 60; $('tk-time').value = sc.time || ''; $('tk-cron').value = sc.expr || '';
-    $('tk-tz').value = tk.timezone || 'UTC'; $('tk-enabled').checked = tk.enabled;
+    $('tk-tz').value = tk.timezone || 'UTC'; $('tk-enabled').checked = tk.enabled; $('tk-policy').value = tk.approval_policy || 'inherit';
     $('tk-heading').textContent = t('tasks.edit'); show($('tk-cancel'), true); syncTaskType();
     $('tk-name').focus();
   }
@@ -1359,7 +1949,8 @@
     else if (tp === TASK_TYPES[1]) sched.time = $('tk-time').value;
     else sched.expr = $('tk-cron').value.trim();
     var body = { name: $('tk-name').value.trim(), prompt: $('tk-prompt').value, project_id: $('tk-project').value || null,
-      schedule: sched, timezone: $('tk-tz').value.trim() || 'UTC', model: $('tk-model').value, enabled: $('tk-enabled').checked };
+      schedule: sched, timezone: $('tk-tz').value.trim() || 'UTC', model: $('tk-model').value, enabled: $('tk-enabled').checked,
+      approval_policy: $('tk-policy').value || 'inherit' };
     var id = $('tk-id').value;
     try {
       if (id) await api('PATCH', '/api/tasks/' + id, body); else await api('POST', '/api/tasks', body);
@@ -1390,13 +1981,27 @@
     $('input').addEventListener('input', autosize);
     $('input').addEventListener('keydown', function (e) {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('composer').requestSubmit(); }
+      else if (e.key === 'ArrowUp' && !$('input').value && state.conv && !busyNow()) {
+        var lastUser = state.conv.messages.slice().reverse().find(function (m) { return m.role === 'user'; });
+        if (lastUser) { e.preventDefault(); startEdit(lastUser); }
+      }
     });
     $('stop-btn').addEventListener('click', stop);
+    $('export-md').addEventListener('click', function () { $('export-menu').open = false; exportConv('md'); });
+    $('export-json').addEventListener('click', function () { $('export-menu').open = false; exportConv('json'); });
+    // Keyboard: Esc stops a reply, Ctrl/Cmd+K searches chats, Ctrl/Cmd+Shift+O starts a new chat,
+    // ArrowUp in an empty composer edits the last message.
+    document.addEventListener('keydown', function (e) {
+      var mod = e.ctrlKey || e.metaKey;
+      var inDialog = !!document.querySelector('dialog[open]');
+      if (e.key === 'Escape' && !inDialog && (state.genStatus === 'running')) { e.preventDefault(); stop(); return; }
+      if (mod && !e.shiftKey && (e.key === 'k' || e.key === 'K') && !inDialog) { e.preventDefault(); $('sidebar').classList.add('open'); $('conv-search').focus(); $('conv-search').select(); return; }
+      if (mod && e.shiftKey && (e.key === 'o' || e.key === 'O') && !inDialog) { e.preventDefault(); newChat(null); return; }
+    });
     $('new-chat').addEventListener('click', function () { newChat(null); });
     $('new-project').addEventListener('click', function () { openProjectDialog(null); });
     $('project-form').addEventListener('submit', submitProject);
     $('pj-delete').addEventListener('click', openProjectDelete);
-    $('pj-upload-btn').addEventListener('click', uploadProjectFile);
     $('pj-skills-custom').addEventListener('change', syncSkillMode);
     $('pj-skills-inherit').addEventListener('change', syncSkillMode);
     $('project-delete-form').addEventListener('submit', submitProjectDelete);
@@ -1413,6 +2018,7 @@
     $('conv-settings-btn').addEventListener('click', openConvSettings);
     $('conv-form').addEventListener('submit', function (e) { if (e.submitter && e.submitter.value === 'save') saveConvSettings(); });
     $('attach-btn').addEventListener('click', openAttach);
+    $('attach-filter').addEventListener('input', drawAttachList);
     $('open-settings').addEventListener('click', function () { openSettings(); });
     $('settings-close').addEventListener('click', function () { $('settings-dialog').close(); });
     document.querySelectorAll('#settings-tabs button').forEach(function (b) { b.addEventListener('click', function () { openTab(b.getAttribute('data-tab')); }); });
@@ -1422,7 +2028,18 @@
     $('p-cancel').addEventListener('click', resetProviderForm);
     $('mcp-form').addEventListener('submit', submitMcp);
     $('memory-form').addEventListener('submit', submitMemory);
-    $('upload-form').addEventListener('submit', submitUpload);
+    $('files-scope').addEventListener('change', function () { state.filesScope = $('files-scope').value; if (settingsBrowser) { settingsBrowser.reset(); settingsBrowser.load().catch(fail); } });
+    document.addEventListener('click', function (e) {
+      document.querySelectorAll('details.menu[open]').forEach(function (d) { if (!d.contains(e.target)) d.open = false; });
+    });
+    // Esc closes an open menu first (instead of the dialog around it)
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      var open = document.querySelectorAll('details.menu[open]');
+      if (!open.length) return;
+      e.preventDefault(); e.stopPropagation();
+      open.forEach(function (d) { d.open = false; var sm = d.querySelector('summary'); if (sm) sm.focus(); });
+    }, true);
     $('s-tools-save').addEventListener('click', saveTools);
     $('task-form').addEventListener('submit', submitTask);
     $('tk-cancel').addEventListener('click', resetTaskForm);
@@ -1432,10 +2049,8 @@
     $('theme-btn').addEventListener('click', cycleTheme);
     $('s-theme').addEventListener('change', function () { setTheme($('s-theme').value, true); });
     $('import-form').addEventListener('submit', submitImport);
-    bindFilePicker('upload-input', 'upload-name');
     bindFilePicker('import-input', 'import-name');
     bindFilePicker('skill-import-input', 'skill-import-name');
-    bindFilePicker('pj-upload-input', 'pj-upload-name');
     $('logout').addEventListener('click', async function () { try { await api('POST', '/api/logout'); } catch (e) { /* ignore */ } location.href = '/login'; });
     $('sidebar-open').addEventListener('click', function () { $('sidebar').classList.add('open'); });
     $('sidebar-close').addEventListener('click', closeSidebar);

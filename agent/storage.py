@@ -88,6 +88,16 @@ class Storage:
             raise AppError("files.too_large", 413, max_mb=max_bytes // (1024 * 1024))
         return data
 
+    def open_body(self, key: str) -> Any:
+        """The object's streaming body (sync; call from a worker thread). Close it when done."""
+        try:
+            return self._c().get_object(Bucket=self.cfg.s3_bucket, Key=key)["Body"]
+        except Exception as exc:
+            raise AppError("storage.download_failed", 502) from exc
+
+    async def open_stream(self, key: str) -> Any:
+        return await asyncio.to_thread(self.open_body, key)
+
     async def delete(self, key: str) -> None:
         client = self._c()
         try:

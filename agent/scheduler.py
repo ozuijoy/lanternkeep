@@ -7,12 +7,15 @@ moved forward in the same transaction, so a second process (or a restart) never 
 for the same slot; `next_run_at` lives in the database, so schedules survive restarts.
 
 A run uses the task's project (its instructions, files, skills and tool permissions). A tool that
-needs approval is denied automatically, or waits for approval, per the project's
-"unattended_approval" setting (or the global one for tasks outside projects).
+would ask for approval runs automatically (recorded as auto-approved), waits for approval, or is
+denied, per the task's approval_policy, or when that is "inherit", the project's
+"unattended_approval" setting (the global one for tasks outside projects). Tools set to Off are
+never offered, whatever the policy.
 """
 from __future__ import annotations
 
 import asyncio
+import os
 import datetime as dt
 import logging
 import re
@@ -28,10 +31,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent.scheduler")
 
-TICK_SECONDS = 20
+TICK_SECONDS = max(1.0, float(os.environ.get("LANTERNKEEP_SCHEDULER_TICK") or 20))  # dev/test override
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 COLS = ("id, project_id, name, prompt, schedule, timezone, enabled, model, conversation_id, next_run_at, "
-        "last_run_at, last_status, last_error, created_at, updated_at")
+        "last_run_at, last_status, last_error, approval_policy, created_at, updated_at")
 
 
 # ------------------------------------------------------------------------------ cron
@@ -196,6 +199,12 @@ class Scheduler:
             if not isinstance(data["model"], str) or len(data["model"]) > 400:
                 raise AppError("request.invalid", 400)
             out["model"] = data["model"]
+        if "approval_policy" in data and data["approval_policy"] is not None:
+            from .permissions import TASK_POLICIES
+
+            if data["approval_policy"] not in TASK_POLICIES:
+                raise AppError("permissions.invalid", 400)
+            out["approval_policy"] = data["approval_policy"]
         if "project_id" in data:
             pid = data["project_id"] or None
             if pid:
@@ -209,10 +218,11 @@ class Scheduler:
         enabled = v.get("enabled", True)
         nxt = next_run(v["schedule"], v["timezone"], dt.datetime.now(dt.timezone.utc)) if enabled else None
         await self.db.execute(
-            """INSERT INTO scheduled_tasks (id, project_id, name, prompt, schedule, timezone, enabled, model, next_run_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            """INSERT INTO scheduled_tasks (id, project_id, name, prompt, schedule, timezone, enabled, model, next_run_at,
+                                           approval_policy)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (tid, v.get("project_id"), v["name"], v["prompt"], Jsonb(v["schedule"]), v["timezone"], enabled,
-             v.get("model", ""), nxt),
+             v.get("model", ""), nxt, v.get("approval_policy", "inherit")),
         )
         return await self.get(tid)
 

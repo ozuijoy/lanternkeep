@@ -42,7 +42,15 @@
       <button id="sidebar-open" class="icon-btn mobile-only" data-i18n-title="chat.conversations" data-i18n-aria-label="chat.conversations">&#x2630;</button>
       <h2 id="chat-title" class="chat-title"></h2>
       <span id="chat-project" class="badge project-badge hidden"></span>
+      <span id="ctx-size" class="ctx-size muted small hidden"></span>
       <select id="model-select" data-i18n-aria-label="chat.model" data-i18n-title="chat.model"></select>
+      <details class="menu" id="export-menu">
+        <summary class="button ghost" data-i18n="chat.export"></summary>
+        <div class="menu-list" role="menu">
+          <button type="button" role="menuitem" class="menu-item" id="export-md" data-i18n="chat.export_md"></button>
+          <button type="button" role="menuitem" class="menu-item" id="export-json" data-i18n="chat.export_json"></button>
+        </div>
+      </details>
       <button id="conv-settings-btn" class="ghost" data-i18n="chat.conv_settings"></button>
     </header>
     <div id="banner" class="banner hidden" role="status"></div>
@@ -55,7 +63,7 @@
     <div id="todo-bar" class="todo-bar hidden"></div>
     <div id="attached-bar" class="attached-bar hidden"></div>
     <form id="composer" class="composer">
-      <button type="button" id="attach-btn" class="icon-btn" data-i18n-title="chat.attach" data-i18n-aria-label="chat.attach">&#x1F4CE;</button>
+      <button type="button" id="attach-btn" class="icon-btn attach-icon" data-i18n-title="chat.attach" data-i18n-aria-label="chat.attach"></button>
       <textarea id="input" rows="1" data-i18n-placeholder="chat.input_placeholder" data-i18n-aria-label="chat.input_placeholder"></textarea>
       <button type="submit" id="send-btn" class="primary" data-i18n="chat.send"></button>
       <button type="button" id="stop-btn" class="danger hidden" data-i18n="chat.stop"></button>
@@ -85,10 +93,28 @@
   <form method="dialog">
     <h3 data-i18n="chat.attach"></h3>
     <p class="muted small" data-i18n="chat.attach_hint"></p>
+    <input id="attach-filter" type="search" data-i18n-placeholder="chat.attach_filter" data-i18n-aria-label="chat.attach_filter">
     <ul id="attach-list" class="pick-list"></ul>
     <p id="attach-empty" class="muted small hidden" data-i18n="files.empty"></p>
     <div class="dialog-actions">
       <button value="close" class="primary" data-i18n="common.close"></button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Move a file or folder -->
+<dialog id="move-dialog" class="dialog">
+  <form method="dialog" id="mv-form">
+    <h3 id="mv-heading"></h3>
+    <div id="mv-scope-row">
+      <label for="mv-scope" data-i18n="files.scope"></label>
+      <select id="mv-scope"></select>
+    </div>
+    <label data-i18n="fb.move_to"></label>
+    <ul id="mv-folders" class="pick-list folder-pick"></ul>
+    <div class="dialog-actions">
+      <button value="cancel" formnovalidate class="ghost" data-i18n="common.cancel"></button>
+      <button value="move" class="primary" data-i18n="fb.move"></button>
     </div>
   </form>
 </dialog>
@@ -116,8 +142,9 @@
       <p class="muted small" data-i18n="projects.permissions_hint"></p>
       <label for="pj-unattended" data-i18n="perm.unattended"></label>
       <select id="pj-unattended">
-        <option value="deny" data-i18n="perm.unattended_deny"></option>
+        <option value="allow" data-i18n="perm.unattended_allow"></option>
         <option value="wait" data-i18n="perm.unattended_wait"></option>
+        <option value="deny" data-i18n="perm.unattended_deny"></option>
       </select>
       <p class="muted small hint" data-i18n="perm.unattended_hint"></p>
       <details id="pj-perm-details" class="perm-details">
@@ -133,13 +160,7 @@
     <fieldset class="plain">
       <legend data-i18n="projects.files"></legend>
       <p class="muted small" id="pj-files-hint"></p>
-      <ul id="pj-file-list" class="item-list compact"></ul>
-      <div id="pj-upload-row" class="row">
-        <input type="file" id="pj-upload-input" class="sr-only" data-i18n-aria-label="files.choose">
-        <label for="pj-upload-input" class="button file-btn" data-i18n="files.choose"></label>
-        <span id="pj-upload-name" class="file-name muted" data-i18n="files.none_chosen"></span>
-        <button type="button" id="pj-upload-btn" class="ghost" data-i18n="files.upload"></button>
-      </div>
+      <div id="pj-files-browser" class="file-browser compact"></div>
     </fieldset>
     <div class="dialog-actions spread">
       <button type="button" id="pj-delete" class="danger" data-i18n="projects.delete"></button>
@@ -333,8 +354,9 @@
         <p class="muted small" data-i18n="perm.modes_hint"></p>
         <label for="s-unattended" data-i18n="perm.unattended_global"></label>
         <select id="s-unattended">
-          <option value="deny" data-i18n="perm.unattended_deny"></option>
+          <option value="allow" data-i18n="perm.unattended_allow"></option>
           <option value="wait" data-i18n="perm.unattended_wait"></option>
+          <option value="deny" data-i18n="perm.unattended_deny"></option>
         </select>
         <p class="muted small hint" data-i18n="perm.unattended_global_hint"></p>
         <div class="grid2">
@@ -376,6 +398,14 @@
             <div><label for="tk-model" data-i18n="tasks.model"></label><select id="tk-model"></select></div>
           </div>
           <p class="muted small hint" data-i18n="tasks.cron_help"></p>
+          <label for="tk-policy" data-i18n="tasks.policy"></label>
+          <select id="tk-policy">
+            <option value="inherit" data-i18n="tasks.policy_inherit"></option>
+            <option value="allow" data-i18n="perm.unattended_allow"></option>
+            <option value="wait" data-i18n="perm.unattended_wait"></option>
+            <option value="deny" data-i18n="perm.unattended_deny"></option>
+          </select>
+          <p class="muted small hint" data-i18n="tasks.policy_hint"></p>
           <label class="check top-gap"><input type="checkbox" id="tk-enabled" checked> <span data-i18n="tasks.enabled"></span></label>
           <div class="actions">
             <button type="button" id="tk-cancel" class="ghost hidden" data-i18n="common.cancel"></button>
@@ -422,18 +452,10 @@
         <p id="files-disabled" class="banner warn hidden" data-i18n="err.storage.not_configured"></p>
         <p class="muted small" id="files-hint"></p>
         <div class="row scope-row">
-          <label for="upload-scope" class="inline-label" data-i18n="files.upload_to"></label>
-          <select id="upload-scope"></select>
+          <label for="files-scope" class="inline-label" data-i18n="files.scope"></label>
+          <select id="files-scope"></select>
         </div>
-        <form id="upload-form" class="row">
-          <input type="file" id="upload-input" class="sr-only" data-i18n-aria-label="files.choose">
-          <label for="upload-input" class="button file-btn" data-i18n="files.choose"></label>
-          <span id="upload-name" class="file-name muted" data-i18n="files.none_chosen"></span>
-          <button type="submit" class="primary" data-i18n="files.upload"></button>
-        </form>
-        <p id="upload-status" class="muted small"></p>
-        <ul id="file-list" class="item-list"></ul>
-        <p id="file-empty" class="muted small hidden" data-i18n="files.empty"></p>
+        <div id="files-browser" class="file-browser"></div>
       </section>
 
       <section data-panel="backup">

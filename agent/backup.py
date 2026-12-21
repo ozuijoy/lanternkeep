@@ -7,16 +7,18 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from . import paths as P
 from .db import Database
 from .errors import AppError
-from .permissions import UNATTENDED, clean_map
+from .permissions import TASK_POLICIES, UNATTENDED, clean_map
 from .scheduler import clean_schedule, next_run, tzinfo
 from .settings_store import DEFAULTS
 from .tools import BUILTIN_MODES
 
 FORMAT = "lanternkeep-backup"
-VERSION = 3  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
+VERSION = 4  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
 # 3: project tool permissions + unattended policy, conversation todos, scheduled tasks
+# 4: folders (files.path and the folders table, empty folders included), task approval_policy
 
 
 def _iso(v: Any) -> Any:
@@ -68,16 +70,18 @@ async def export_all(db: Database, include_embeddings: bool = False) -> dict[str
         "memories": [_row(r) for r in await db.fetch("SELECT id, content, source_conversation_id, created_at FROM memories ORDER BY id")],
         "files": [
             _row(r) for r in await db.fetch(
-                "SELECT id, filename, content_type, size, s3_key, status, error, char_count, project_id, created_at FROM files"
+                "SELECT id, filename, path, content_type, size, s3_key, status, error, char_count, project_id, created_at, "
+                "updated_at FROM files ORDER BY path, filename"
             )
         ],
+        "folders": [_row(r) for r in await db.fetch("SELECT project_id, path, created_at FROM folders ORDER BY path")],
         "chunks": [
             _row(r) for r in await db.fetch(f"SELECT file_id, ord, content{emb} FROM chunks ORDER BY file_id, ord")
         ],
         "conversation_files": await db.fetch("SELECT conversation_id, file_id FROM conversation_files"),
         "scheduled_tasks": [
             _row(r) for r in await db.fetch(
-                "SELECT id, project_id, name, prompt, schedule, timezone, enabled, model, conversation_id, created_at "
+                "SELECT id, project_id, name, prompt, schedule, timezone, enabled, model, conversation_id, approval_policy, created_at "
                 "FROM scheduled_tasks"
             )
         ],
@@ -128,7 +132,7 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                         tperm = clean_map(pr.get("tool_permissions") or {}, BUILTIN_MODES, allow_inherit=True)
                     except AppError:
                         tperm = {}
-                    unatt = pr.get("unattended_approval") if pr.get("unattended_approval") in UNATTENDED else "deny"
+                    unatt = pr.get("unattended_approval") if pr.get("unattended_approval") in UNATTENDED else "allow"
                     cur = await conn.execute(
                         """INSERT INTO projects (id, name, instructions, model, use_global_files, skill_mode,
                                                 tool_permissions, unattended_approval, created_at, updated_at)
@@ -203,15 +207,50 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                         )
                         existing_mem.add(mem["content"])
                         bump("memories", 1)
+                for d in data.get("folders") or []:  # v4; folders of older backups are implied by file paths
+                    try:
+                        path = P.norm_folder(d.get("path"))
+                    except AppError:
+                        continue
+                    for anc in P.ancestors(path):
+                        cur = await conn.execute(
+                            "INSERT INTO folders (project_id, path) VALUES ((SELECT id FROM projects WHERE id=%s), %s) "
+                            "ON CONFLICT DO NOTHING", (d.get("project_id"), anc))
+                        bump("folders", cur.rowcount)
                 new_files: set[str] = set()
                 for f in data.get("files") or []:
+                    if (await (await conn.execute("SELECT 1 FROM files WHERE id=%s", (f["id"],))).fetchone()):
+                        continue  # already here (merging the same backup twice)
+                    try:
+                        folder = P.norm_folder(f.get("path") or "")  # v1-v3: no path -> the root
+                    except AppError:
+                        folder = ""
+                    pid = (await (await conn.execute("SELECT id FROM projects WHERE id=%s", (f.get("project_id"),))).fetchone()
+                           or {}).get("id") if f.get("project_id") else None
+                    name = str(f["filename"])[:255] or "file"
+                    cand, n = name, 2
+                    while True:  # a different file already has this path here: keep both
+                        taken = await (await conn.execute(
+                            """SELECT EXISTS (SELECT 1 FROM files WHERE COALESCE(project_id,'')=%s AND path=%s AND filename=%s)
+                                   OR EXISTS (SELECT 1 FROM folders WHERE COALESCE(project_id,'')=%s AND path=%s) AS t""",
+                            (pid or "", folder, cand, pid or "", P.join(folder, cand)))).fetchone()
+                        if not taken["t"]:
+                            break
+                        cand = P.variant(name, n)
+                        n += 1
+                    for anc in P.ancestors(folder):
+                        cur = await conn.execute(
+                            "INSERT INTO folders (project_id, path) VALUES (%s, %s) ON CONFLICT DO NOTHING", (pid, anc))
+                        bump("folders", cur.rowcount)
                     cur = await conn.execute(
-                        """INSERT INTO files (id, filename, content_type, size, s3_key, status, error, char_count, project_id, created_at)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),COALESCE(%s::timestamptz, now()))
+                        """INSERT INTO files (id, filename, path, content_type, size, s3_key, status, error, char_count,
+                                              project_id, created_at, updated_at)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now()),
+                                   COALESCE(%s::timestamptz, %s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
-                        (f["id"], f["filename"], f.get("content_type") or "application/octet-stream", int(f.get("size") or 0),
+                        (f["id"], cand, folder, f.get("content_type") or "application/octet-stream", int(f.get("size") or 0),
                          f["s3_key"], f.get("status") or "ready", f.get("error"), int(f.get("char_count") or 0),
-                         f.get("project_id"), f.get("created_at")),
+                         pid, f.get("created_at"), f.get("updated_at"), f.get("created_at")),
                     )
                     if cur.rowcount:
                         new_files.add(f["id"])
@@ -244,12 +283,13 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                     nxt = next_run(sched, t.get("timezone") or "UTC", now) if enabled else None
                     cur = await conn.execute(
                         """INSERT INTO scheduled_tasks (id, project_id, name, prompt, schedule, timezone, enabled, model,
-                                                       conversation_id, next_run_at, created_at)
+                                                       conversation_id, next_run_at, approval_policy, created_at)
                            VALUES (%s,(SELECT id FROM projects WHERE id=%s),%s,%s,%s,%s,%s,%s,
-                                   (SELECT id FROM conversations WHERE id=%s),%s,COALESCE(%s::timestamptz, now()))
+                                   (SELECT id FROM conversations WHERE id=%s),%s,%s,COALESCE(%s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
                         (t["id"], t.get("project_id"), str(t["name"])[:100], str(t["prompt"]), Jsonb(sched),
                          t.get("timezone") or "UTC", enabled, t.get("model") or "", t.get("conversation_id"), nxt,
+                         t.get("approval_policy") if t.get("approval_policy") in TASK_POLICIES else "inherit",
                          t.get("created_at")),
                     )
                     bump("scheduled_tasks", cur.rowcount)

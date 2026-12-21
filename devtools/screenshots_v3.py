@@ -1,18 +1,23 @@
-"""Dev-only: seed a fresh demo stack with v3 data (file tools, approvals, permissions, scheduled tasks)
-and capture screenshots in light and dark themes with Playwright (headless Chromium).
+"""Dev-only: seed a fresh demo stack with v3/v4 data (file tools, folders, approvals, permissions,
+scheduled tasks) and capture screenshots in light and dark themes with Playwright (headless Chromium).
 
 Usage: python devtools/screenshots_v3.py --base http://127.0.0.1:8090 --lang <locale code> --out DIR
-Run it against a freshly started devtools/demo_stack.py (one language per fresh stack).
+Run it against a freshly started devtools/demo_stack.py (one language per fresh stack), or pass
+--spawn to start (and stop) one itself.
 Files are written as <lang>-<NN-name>-<light|dark>.png. Playwright is NOT an app dependency.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+for _k in [k for k in os.environ if k.lower().endswith("_proxy")]:  # local demo stack: never via a proxy
+    del os.environ[_k]
 
 C = {
     "en": {
@@ -26,6 +31,13 @@ C = {
         "task2": "Hourly uptime check", "task2_p": "Check the status page and post the result to the team webhook.",
         "chat2": "Pricing questions",
         "task2_done": "The webhook call was declined because nobody was there to approve it. Reporting here instead: all services are up.",
+        "org_q": "Write the Q1 report and notes from this week's meetings, and keep them organized.",
+        "org_a": "Done. I put the **report** in `reports/2026/` and the meeting notes in `notes/meetings/`, next to the research you uploaded.",
+        "report": "# Q1 report\n\nRevenue up 12%.\n", "note1": "# Kickoff\n- scope agreed\n", "note2": "# Review\n- launch moves to 10 March\n",
+        "research": {"research/interviews/mia.md": "# Interview: Mia\n", "research/interviews/taipei.md": "# Taipei visit\n",
+                     "research/data/prices.csv": "item,price\nlantern,12\n", "research/sources.md": "# Sources\n"},
+        "task3": "Weekly file tidy-up", "task3_p": "Move last week's drafts into archive/ and summarize what changed.",
+        "task3_done": "Moved 1 draft into archive/2026/. Summary: the launch plan now says 10 March.",
     },
     "zh-TW": {
         "project": "Zephyr 新品上市", "instr": "以上市分析師的角度回答，內容簡短。",
@@ -38,6 +50,13 @@ C = {
         "task2": "每小時服務檢查", "task2_p": "檢查狀態頁面，並把結果送到團隊的 webhook。",
         "chat2": "定價問題",
         "task2_done": "無人可以核准，所以 webhook 呼叫已被拒絕。改在這裡回報：所有服務運作正常。",
+        "org_q": "幫我寫第一季報告和本週的會議紀錄，並且整理好檔案。",
+        "org_a": "完成了。**報告**放在 `報告/2026/`，會議紀錄放在 `筆記/會議/`，和你上傳的研究資料放在一起。",
+        "report": "# 第一季報告\n\n營收成長 12%。\n", "note1": "# 啟動會議\n- 已確認範圍\n", "note2": "# 檢討會議\n- 上市延到 3 月 10 日\n",
+        "research": {"研究/訪談/mia.md": "# 訪談：Mia\n", "研究/訪談/台北.md": "# 台北拜訪\n",
+                     "研究/資料/價格.csv": "品項,價格\n燈籠,12\n", "研究/來源.md": "# 來源\n"},
+        "task3": "每週整理檔案", "task3_p": "把上週的草稿移到 archive/，並摘要有哪些變更。",
+        "task3_done": "已把 1 份草稿移到 archive/2026/。摘要：上市計畫的日期改為 3 月 10 日。",
     },
 }
 
@@ -48,7 +67,34 @@ def main() -> None:
     ap.add_argument("--lang", default="en")
     ap.add_argument("--out", required=True)
     ap.add_argument("--password", default="demo-password")
+    ap.add_argument("--spawn", action="store_true", help="start a fresh devtools/demo_stack.py for this run")
+    ap.add_argument("--pg", default="postgresql://postgres@127.0.0.1:54329/postgres")
     a = ap.parse_args()
+    proc = None
+    if a.spawn:
+        import subprocess
+        import sys
+        import urllib.request
+
+        port = int(a.base.rsplit(":", 1)[1])
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("demo_stack.py")), "--pg", a.pg, "--port", str(port),
+                                 "--db", f"lk_shots_{a.lang.replace('-', '_').lower()}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(300):
+            try:
+                if b'"db":"ok"' in urllib.request.urlopen(a.base + "/healthz", timeout=1).read().replace(b" ", b""):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+    try:
+        run(a)
+    finally:
+        if proc:
+            proc.terminate()
+            proc.wait(10)
+
+
+def run(a: argparse.Namespace) -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     port = int(a.base.rsplit(":", 1)[1])
@@ -59,7 +105,10 @@ def main() -> None:
     H = {"Origin": a.base}
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        env = dict(os.environ)
+        if os.environ.get("LK_BROWSER_LD"):
+            env["LD_LIBRARY_PATH"] = os.environ["LK_BROWSER_LD"]
+        browser = pw.chromium.launch(env=env)
         seed_ctx = browser.new_context()
         req = seed_ctx.request
 
@@ -90,8 +139,8 @@ def main() -> None:
         c = api("POST", "/api/conversations", {"project_id": proj["id"]})
         push([
             {"tool_calls": [{"id": "c_t1", "name": "todo_write", "arguments": {"items": [{"content": x, "status": s} for x, s in T["todos"]]}}]},
-            {"tool_calls": [{"id": "c_f1", "name": "file_write", "arguments": {"name": "launch-plan.md", "content": T["plan_v1"]}}]},
-            {"text": T["intro"], "tool_calls": [{"id": "c_f2", "name": "file_write", "arguments": {"name": "launch-plan.md", "content": T["plan_v2"], "mode": "overwrite"}}]},
+            {"tool_calls": [{"id": "c_f1", "name": "file_write", "arguments": {"name": "plans/launch-plan.md", "content": T["plan_v1"]}}]},
+            {"text": T["intro"], "tool_calls": [{"id": "c_f2", "name": "file_write", "arguments": {"name": "plans/launch-plan.md", "content": T["plan_v2"], "mode": "overwrite"}}]},
         ])
         api("POST", f"/api/conversations/{c['id']}/messages", {"content": T["q"]})
         wait_conv(c["id"])
@@ -107,6 +156,31 @@ def main() -> None:
         push([{"tool_calls": [{"id": "c_h1", "name": "http_request", "arguments": {"method": "POST", "url": "https://hooks.example.com/team", "json": {"status": "ok"}}}]},
               {"text": T["task2_done"]}])
         api("POST", f"/api/tasks/{t2['id']}/run")
+        time.sleep(1.5)
+        # v4: uploaded research in folders, an empty folder, and a chat where the agent files its outputs
+        for rel, body in T["research"].items():
+            folder, fname = rel.rsplit("/", 1)
+            r = req.post(a.base + "/api/files", headers=H, multipart={
+                "file": {"name": fname, "mimeType": "text/plain", "buffer": body.encode()}, "folder": folder, "project_id": proj["id"]})
+            assert r.ok, r.text()
+        api("POST", "/api/folders", {"scope": proj["id"], "path": "archive/2026"})
+        rep_dir, notes_dir = ("報告/2026", "筆記/會議") if L == "zh-TW" else ("reports/2026", "notes/meetings")
+        c3 = api("POST", "/api/conversations", {"project_id": proj["id"], "title": T["org_q"][:24]})
+        push([
+            {"tool_calls": [{"id": "c_o1", "name": "file_list", "arguments": {}}]},
+            {"tool_calls": [{"id": "c_o2", "name": "file_write", "arguments": {"name": rep_dir + "/q1.md", "content": T["report"]}},
+                            {"id": "c_o3", "name": "file_write", "arguments": {"name": notes_dir + "/2026-03-01.md", "content": T["note1"]}},
+                            {"id": "c_o4", "name": "file_write", "arguments": {"name": notes_dir + "/2026-03-08.md", "content": T["note2"]}}]},
+            {"text": T["org_a"], "chunk": 30},
+        ])
+        api("POST", f"/api/conversations/{c3['id']}/messages", {"content": T["org_q"]})
+        wait_conv(c3["id"])
+        # a task with full access: its file_move is auto-approved and shown
+        t3 = api("POST", "/api/tasks", {"name": T["task3"], "prompt": T["task3_p"], "project_id": proj["id"], "approval_policy": "allow",
+                                        "schedule": {"type": "cron", "expr": "0 18 * * 5"}, "timezone": "Asia/Taipei"})
+        push([{"tool_calls": [{"id": "c_m1", "name": "file_move", "arguments": {"file": "plans/launch-plan.md", "to": "archive/2026/"}}]},
+              {"text": T["task3_done"]}])
+        api("POST", f"/api/tasks/{t3['id']}/run")
         time.sleep(1.5)
         seed_ctx.close()
 
@@ -171,9 +245,63 @@ def main() -> None:
             shot("10-settings-general-theme")
             page.click("#settings-close")
             # the unattended task's chat (auto-denied approval)
-            page.click(".conv-item:has(.task-mark) .conv-title")
-            page.wait_for_selector(".approval.auto_denied")
+            page.click(f".conv-item:has(.task-mark) .conv-title:has-text('{T['task2']}')")
+            page.wait_for_selector(".tool-card .badge.ap-auto_denied")
+            page.click(".tool-card:has(.badge.ap-auto_denied) summary")
             shot("11-task-chat-auto-denied")
+            # v4: the agent's outputs in folders (tool cards with paths)
+            page.click(f".conv-item .conv-title:has-text('{T['org_q'][:10]}')")
+            page.wait_for_selector(".msg.assistant .md code")
+            page.click(".tool-card:has-text('file_list') summary")
+            page.evaluate("() => { const m = document.getElementById('messages'); m.scrollTop = 0; }")
+            shot("12-chat-agent-wrote-into-folders")
+            # v4: the task chat with an auto-approved call
+            page.click(f".conv-item .conv-title:has-text('{T['task3']}')")
+            page.wait_for_selector(".tool-card .badge.auto-approved")
+            page.click(".tool-card:has(.badge.auto-approved) summary")
+            shot("13-task-chat-auto-approved")
+            # v4: the folder tree with files, and the Download (ZIP) menu
+            page.click("#open-settings")
+            page.click("#settings-tabs button[data-tab=files]")
+            page.wait_for_selector("#files-scope option", state="attached")
+            page.select_option("#files-scope", proj["id"])
+            page.wait_for_selector("#files-browser .fb-row.folder")
+            first = "研究" if L == "zh-TW" else "research"
+            page.click(f"#files-browser .fb-tree .tree-label:text-is('{first}')")
+            page.wait_for_selector("#files-browser .fb-row.folder")
+            for _ in range(20):  # expand every folder in the tree (each click re-renders it)
+                closed = page.locator("#files-browser .fb-tree .tree-caret:not([disabled]):text-is('\u25B8')")
+                if not closed.count():
+                    break
+                closed.first.click()
+            shot("14-files-folder-tree")
+            page.click("#files-browser .fb-toolbar details.menu:last-of-type summary")
+            page.wait_for_selector("#files-browser details.menu[open] .menu-item")
+            shot("15-files-download-zip-menu")
+            page.keyboard.press("Escape")
+            page.click("#settings-close")
+            # v4: the scheduled task form with the per-task policy
+            page.click("#open-settings")
+            page.click("#settings-tabs button[data-tab=tasks]")
+            page.wait_for_selector("#task-list .task-card")
+            page.evaluate("() => { document.getElementById('tk-policy').scrollIntoView({block: 'center'}); }")
+            shot("16-task-form-policy")
+            page.click("#settings-close")
+            # v4: message actions (copy, regenerate, branch) and the export menu
+            page.click(f".conv-item:has-text('{T['chat2']}') .conv-title")
+            page.wait_for_selector(".msg.assistant .md table")
+            page.hover(".msg.assistant:last-child")
+            page.click("#export-menu summary")
+            page.wait_for_selector("#export-md", state="visible")
+            page.hover(".msg.assistant:last-child")
+            shot("17-chat-actions-export")
+            page.click("#export-menu summary")
+            # v4: editing the last message in place (ArrowUp in an empty composer)
+            page.locator("#input").focus()
+            page.keyboard.press("ArrowUp")
+            page.wait_for_selector(".edit-box")
+            shot("18-chat-edit-message")
+            page.keyboard.press("Escape")
             if errors:
                 print("CONSOLE ERRORS:", theme, errors, flush=True)
             ctx.close()

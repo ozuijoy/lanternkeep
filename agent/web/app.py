@@ -8,7 +8,6 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..auth import SESSION_COOKIE, UNSAFE_METHODS, origin_ok
@@ -16,6 +15,8 @@ from ..config import STATIC_DIR, Config
 from ..errors import AppError
 from ..services import Services
 from .routes import router
+from .compress import JSONGzipMiddleware
+from .static import StaticAssets
 
 log = logging.getLogger("agent.web")
 
@@ -109,5 +110,14 @@ def create_app(cfg: Config) -> FastAPI:
         return JSONResponse(await error_body(request, "internal"), status_code=500)
 
     app.include_router(router)
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.add_middleware(JSONGzipMiddleware)
+    app.state.assets = StaticAssets(STATIC_DIR)
+
+    @app.get("/static/{name:path}")
+    async def static_file(name: str, request: Request):
+        resp = app.state.assets.response(request, name)
+        if resp is None:
+            raise StarletteHTTPException(404)
+        return resp
+
     return app

@@ -317,7 +317,7 @@ async def test_backup_round_trip_v3(client, app_server, reset_perms):
     tk = (await client.post("/api/tasks", json={"name": "BK", "prompt": "p", "project_id": pj["id"],
                                                 "schedule": {"type": "cron", "expr": "0 9 * * 1"}})).json()
     data = (await client.get("/api/backup/export")).json()
-    assert data["version"] == 3
+    assert data["version"] == 4
     assert data["settings"]["tool_permissions"]["tools"] == {"web_fetch": "ask"}
     p = next(x for x in data["projects"] if x["id"] == pj["id"])
     assert p["tool_permissions"]["tools"] == {"run_python": "allow"} and p["unattended_approval"] == "wait"

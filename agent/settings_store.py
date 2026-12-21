@@ -25,7 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "ui_locale": "",
     "ui_theme": "system",  # system | light | dark
     "tool_permissions": {},  # see agent/permissions.py
-    "unattended_approval": "deny",  # scheduled runs outside projects: deny | wait
+    "unattended_approval": "allow",  # scheduled runs outside projects: allow | wait | deny
     "run_python_timeout": 30,  # seconds
     "run_python_memory_mb": 256,
 }
@@ -82,7 +82,7 @@ def _validate(key: str, value: Any) -> Any:
 
             return clean_map(value, BUILTIN_MODES, allow_inherit=True)
         if key == "unattended_approval":
-            if value not in ("deny", "wait"):
+            if value not in ("allow", "wait", "deny"):
                 raise ValueError
             return value
         if key == "run_python_timeout":

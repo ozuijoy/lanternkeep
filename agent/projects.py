@@ -117,7 +117,7 @@ class ProjectStore:
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (pid, v["name"], v.get("instructions", ""), v.get("model", ""),
                      v.get("use_global_files", True), v.get("skill_mode", "inherit"),
-                     Jsonb(v.get("tool_permissions") or {}), v.get("unattended_approval", "deny")),
+                     Jsonb(v.get("tool_permissions") or {}), v.get("unattended_approval", "allow")),
                 )
                 if "skill_ids" in v:
                     await self._set_skills(conn, pid, v["skill_ids"])
@@ -154,7 +154,10 @@ class ProjectStore:
             for r in await self.db.fetch("SELECT id FROM files WHERE project_id=%s", (pid,)):
                 await self.svc.files.delete(r["id"])
                 files += 1
-        # ON DELETE SET NULL moves what is left to "no project" / global
+        else:
+            # Folders and files become global; a path already taken there gets " (2)".
+            await self.svc.files.adopt_into_global(pid)
+        # ON DELETE SET NULL moves the chats that are left to "no project"
         await self.db.execute("DELETE FROM projects WHERE id=%s", (pid,))
         return {
             "deleted_chats": chats, "deleted_files": files,

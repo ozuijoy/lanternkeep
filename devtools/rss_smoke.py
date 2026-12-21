@@ -59,6 +59,15 @@ try:
     for _ in range(10): c.post("/api/knowledge/search", json={"query": "lorem ipsum"})
     for pid in projects: c.post("/api/knowledge/search", json={"query": "paragraph", "project_id": pid})
     c.get("/api/backup/export")
+    # folders + streamed downloads: 40 files in nested folders (8 MB incompressible), whole-scope ZIP and single files
+    for i in range(40):
+        c.post("/api/files", files={"file": (f"blob-{i}.bin", os.urandom(200_000))}, data={"folder": f"bulk/{i % 4}/sub-{i % 3}"})
+    c.post("/api/folders", json={"scope": "global", "path": "bulk/empty"})
+    with c.stream("GET", "/api/files/zip", params={"scope": "global"}) as r:
+        zsize = sum(len(ch) for ch in r.iter_bytes())
+    for f in c.get("/api/files/tree", params={"scope": "global"}).json()["files"][:10]:
+        c.get(f"/api/files/{f['id']}/content")
+    print("streamed ZIP of the global files:", zsize, "bytes")
     print("files:", [(f["filename"], f["status"]) for f in c.get("/api/files").json()][:3], "...")
     print("RSS after 40 chats (20 in 5 projects), 30 skills, 21 uploads (incl. 2 MB text), reranked search, web search, export:"); rss(app.pid)
 finally:

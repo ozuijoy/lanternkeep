@@ -34,7 +34,10 @@ def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, 
     return {"type": "object", "properties": props, "required": required or []}
 
 
-FILE_REF = {"type": "string", "description": "File id or exact file name (see file_list)."}
+FILE_REF = {"type": "string", "description": "File id, or its path from the root such as notes/2026/plan.md (see file_list)."}
+ORGANIZE = (
+    " Keep the files organized: put new files in sensible folders (for example reports/, notes/2026/, data/, "
+    "drafts/) instead of the root, and reuse the existing structure; call file_list first to see it.")
 
 # name -> (group, modes, default mode, spec). Names, descriptions and parameter descriptions are
 # never localized, whatever the UI language.
@@ -47,13 +50,19 @@ TOOLS: dict[str, dict[str, Any]] = {
         }, ["query"])}},
     "file_list": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
         "description": (
-            "List the knowledge-base files visible in this conversation (the project's files, plus global files "
-            "if the project includes them; outside a project: global files) with id, name, size, type, "
-            "updated time and text status."),
-        "parameters": _obj({"name_filter": {"type": "string", "description": "Optional case-insensitive substring of the file name."}})}},
+            "List the knowledge-base folders and files visible in this conversation (the project's files, plus "
+            "global files if the project includes them; outside a project: global files). Returns a text tree "
+            "and each file's id, path, size, type, updated time and text status. Call it before writing files "
+            "so new files fit the existing folder structure."),
+        "parameters": _obj({
+            "folder": {"type": "string", "description": "Optional folder to list, e.g. notes/2026 (default: the root)."},
+            "recursive": {"type": "boolean", "default": True,
+                          "description": "Include sub-folders (default true); false lists only the folder's own entries."},
+            "name_filter": {"type": "string", "description": "Optional case-insensitive substring of the file path."},
+        })}},
     "file_read": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
         "description": (
-            "Read a file's extracted text by id or exact name, in pages. Returns total_chars and next_offset; "
+            "Read a file's extracted text by id or path, in pages. Returns total_chars and next_offset; "
             "call again with offset=next_offset to continue."),
         "parameters": _obj({
             "file": FILE_REF,
@@ -64,23 +73,26 @@ TOOLS: dict[str, dict[str, Any]] = {
     "file_search": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
         "description": (
             "Grep-style search of the text of files in this conversation's scope. Returns matching lines with "
-            "line numbers and surrounding lines. Use knowledge_search for meaning-based search."),
+            "file paths, line numbers and surrounding lines. Use knowledge_search for meaning-based search."),
         "parameters": _obj({
             "pattern": {"type": "string", "description": "Text to find (or a Python regular expression if regex is true)."},
             "regex": {"type": "boolean", "description": "Treat pattern as a regular expression.", "default": False},
             "case_sensitive": {"type": "boolean", "default": False, "description": "Match case exactly."},
-            "file": {"type": "string", "description": "Optional: only search this file (id or exact name)."},
+            "file": {"type": "string", "description": "Optional: only search this file (id or path)."},
+            "folder": {"type": "string", "description": "Optional: only search files inside this folder (recursively)."},
             "context": {"type": "integer", "description": "Lines of context before and after (0-5).", "default": 1},
             "max_results": {"type": "integer", "description": "Max matching lines (1-100).", "default": 30},
         }, ["pattern"])}},
     "file_write": {"group": "files", "modes": AUTO, "default": "auto", "needs_storage": True, "spec": {
         "description": (
             "Create a text file in the knowledge base (stored and indexed like an upload) in this conversation's "
-            "scope: the project if the chat is in one, otherwise global. mode=create fails if the name exists; "
+            "scope: the project if the chat is in one, otherwise global. The name is a path such as "
+            "reports/2026/q1-summary.md; missing folders are created. mode=create fails if the path exists; "
             "overwrite replaces it; append adds to its end. Changing an existing file may need the user's "
-            "approval. Text formats only (.md, .txt, .json, .csv, .py, ...); .md is added if there is no extension."),
+            "approval. Text formats only (.md, .txt, .json, .csv, .py, ...); .md is added if there is no extension."
+            + ORGANIZE),
         "parameters": _obj({
-            "name": {"type": "string", "description": "File name, e.g. notes.md."},
+            "name": {"type": "string", "description": "File path, e.g. notes/meeting-2026-03-01.md (folders are created)."},
             "content": {"type": "string", "description": "The full text to write (or to append)."},
             "mode": {"type": "string", "enum": ["create", "overwrite", "append"], "default": "create",
                      "description": "create (default), overwrite or append."},
@@ -96,15 +108,29 @@ TOOLS: dict[str, dict[str, Any]] = {
             "replace_all": {"type": "boolean", "default": False, "description": "Replace every occurrence."},
         }, ["file", "old_string", "new_string"])}},
     "file_delete": {"group": "files", "modes": STD, "default": "ask", "needs_storage": True, "spec": {
-        "description": "Delete a knowledge-base file (its stored object and its index).",
-        "parameters": _obj({"file": FILE_REF}, ["file"])}},
+        "description": (
+            "Delete a knowledge-base file (its stored object and its index), or a whole folder with everything "
+            "inside it: give the folder path ending in '/', e.g. drafts/old/."),
+        "parameters": _obj({"file": {"type": "string",
+                                     "description": "File id or path, or a folder path ending in '/'."}}, ["file"])}},
     "file_move": {"group": "files", "modes": STD, "default": "ask", "needs_storage": True, "spec": {
-        "description": "Rename a file and/or move it between this chat's project and the global files.",
+        "description": (
+            "Move or rename a file or a folder. 'to' is the new path (archive/2025/plan.md), or an existing "
+            "folder (or a path ending in '/') to move it into, or '/' for the root. Missing folders are created. "
+            "A file can also move between this chat's project and the global files with 'scope'; folders move "
+            "within their scope." + ORGANIZE),
         "parameters": _obj({
-            "file": FILE_REF,
-            "new_name": {"type": "string", "description": "New file name (optional)."},
-            "scope": {"type": "string", "enum": ["project", "global"], "description": "Move to the project or to global files (optional)."},
+            "file": {"type": "string", "description": "File id or path, or a folder path ending in '/'."},
+            "to": {"type": "string", "description": "New path, or a destination folder ending in '/' (optional)."},
+            "new_name": {"type": "string", "description": "New name only, keeping the folder (optional)."},
+            "scope": {"type": "string", "enum": ["project", "global"], "description": "Move a file to the project or to global files (optional)."},
         }, ["file"])}},
+    "folder_create": {"group": "files", "modes": STD, "default": "allow", "needs_storage": True, "spec": {
+        "description": (
+            "Create a folder (and any missing parent folders) in this conversation's scope, e.g. reports/2026. "
+            "Creating a folder that exists is not an error. file_write creates folders by itself; use this "
+            "for an empty folder or to set up a structure first." + ORGANIZE),
+        "parameters": _obj({"path": {"type": "string", "description": "Folder path, e.g. research/sources."}}, ["path"])}},
     "web_search": {"group": "web", "modes": STD, "default": "allow", "spec": {
         "description": "Search the web. Returns titles, URLs and snippets.",
         "parameters": _obj({"query": {"type": "string", "description": "Search query."},
@@ -130,13 +156,14 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Run Python 3 code in a separate process with a time limit and memory limit, in an empty temporary "
             "working directory that is deleted afterwards. Returns stdout, stderr and the exit code. Print what you "
-            "need. input_files copies knowledge-base files into the working directory; output_files saves files the "
-            "code wrote back to the knowledge base (new files in this conversation's scope)."),
+            "need. input_files copies knowledge-base files into the working directory at their paths "
+            "(notes/a.csv -> ./notes/a.csv); output_files saves files the code wrote back to the knowledge base at "
+            "the same relative path (out/chart.png -> folder out/), as new files in this conversation's scope."),
         "parameters": _obj({
             "code": {"type": "string", "description": "Python source to run."},
-            "input_files": {"type": "array", "items": {"type": "string"}, "description": "File ids or names to copy in (optional)."},
+            "input_files": {"type": "array", "items": {"type": "string"}, "description": "File ids or paths to copy in (optional)."},
             "output_files": {"type": "array", "items": {"type": "string"},
-                             "description": "Relative paths in the working directory to save to the knowledge base (optional)."},
+                             "description": "Relative paths in the working directory to save to the knowledge base, e.g. reports/chart.png (optional)."},
         }, ["code"])}},
     "calculator": {"group": "code", "modes": STD, "default": "allow", "spec": {
         "description": (
@@ -181,7 +208,7 @@ TOOLS: dict[str, dict[str, Any]] = {
 BUILTIN_SPECS = {k: v["spec"] for k, v in TOOLS.items()}  # kept for callers of the old name
 BUILTIN_MODES = {k: v["modes"] for k, v in TOOLS.items()}
 PROPOSE_TOOLS = {"memory_save", "memory_delete"}
-FILE_CHANGING = {"file_write", "file_edit", "file_delete", "file_move", "run_python"}
+FILE_CHANGING = {"file_write", "file_edit", "file_delete", "file_move", "folder_create", "run_python"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 DISABLED_RESULT = "This tool is turned off in the user's tool permissions."
 
@@ -328,7 +355,7 @@ async def run_auto_tool(
             return _dump(await run_python(svc, args, ctx))
         fn = {"file_list": kb.file_list, "file_read": kb.file_read, "file_search": kb.file_search,
               "file_write": kb.file_write, "file_edit": kb.file_edit, "file_delete": kb.file_delete,
-              "file_move": kb.file_move}.get(name)
+              "file_move": kb.file_move, "folder_create": kb.folder_create}.get(name)
         if fn:
             return _dump(await fn(svc, args, ctx))
     except kb.ToolError as exc:
@@ -424,10 +451,15 @@ async def run_python(svc: "Services", args: dict[str, Any], ctx: dict[str, Any])
             if size == 0 or size > svc.files.max_bytes:
                 errors.append({"path": str(rel), "error": "empty or larger than the upload limit"})
                 continue
-            name = await _unique_name(svc, kb.clean_name(p.name, default_ext="", text_only=False), kb.own_project(ctx))
-            ctype = kb.content_type_for(name) if os.path.splitext(name)[1].lower() in kb.WRITE_EXTS else _guess(name)
-            row = await svc.files.save_bytes(name, ctype, p.read_bytes(), kb.own_project(ctx))
-            saved.append({"id": row["id"], "name": row["filename"], "size": row["size"]})
+            try:
+                folder, base = kb.clean_path(str(rel) or p.name, default_ext="", text_only=False)
+            except kb.ToolError as exc:
+                errors.append({"path": str(rel), "error": str(exc)})
+                continue
+            pid = kb.own_project(ctx)
+            ctype = kb.content_type_for(base) if os.path.splitext(base)[1].lower() in kb.WRITE_EXTS else _guess(base)
+            row = await svc.files.save_bytes(base, ctype, p.read_bytes(), pid, folder, on_conflict="rename")
+            saved.append({"id": row["id"], "path": kb.full_path(row), "name": row["filename"], "size": row["size"]})
         out: dict[str, Any] = {}
         if saved:
             out["saved_files"] = saved
@@ -442,15 +474,6 @@ def _guess(name: str) -> str:
     import mimetypes
 
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
-
-
-async def _unique_name(svc: "Services", name: str, pid: str | None) -> str:
-    base, ext = os.path.splitext(name)
-    cand, n = name, 2
-    while await svc.files.find_in(cand, pid):
-        cand = f"{base} ({n}){ext}"
-        n += 1
-    return cand
 
 
 async def run_mcp_tool(svc: "Services", box: ToolBox, name: str, args: dict[str, Any]) -> str:

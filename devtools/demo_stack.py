@@ -1,7 +1,8 @@
 """Dev-only: run Lanternkeep with local mocks (moto S3, mock LLM, mock MCP) for demos and screenshots.
 
 Usage: python devtools/demo_stack.py --pg postgresql://postgres@127.0.0.1:54329/postgres --port 8090
-Creates a fresh database `lanternkeep_demo`. The mock LLM accepts scripted replies on
+Creates a fresh database `lanternkeep_demo` (--keep-db reuses it, e.g. to test a restart; --s3-endpoint
+uses an S3 server that outlives this process). The mock LLM accepts scripted replies on
 POST http://127.0.0.1:<port+1>/control/push  (JSON list of steps, see tests/mocks.py).
 """
 from __future__ import annotations
@@ -33,20 +34,28 @@ async def main() -> None:
     ap.add_argument("--pg", default="postgresql://postgres@127.0.0.1:54329/postgres")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--db", default="lanternkeep_demo")
+    ap.add_argument("--keep-db", action="store_true")
+    ap.add_argument("--s3-endpoint", default="")
     a = ap.parse_args()
-    with psycopg.connect(a.pg, autocommit=True) as c:
-        c.execute(f'DROP DATABASE IF EXISTS "{a.db}" WITH (FORCE)')
-        c.execute(f'CREATE DATABASE "{a.db}"')
+    if not a.keep_db:
+        with psycopg.connect(a.pg, autocommit=True) as c:
+            c.execute(f'DROP DATABASE IF EXISTS "{a.db}" WITH (FORCE)')
+            c.execute(f'CREATE DATABASE "{a.db}"')
     db_url = a.pg.rsplit("/", 1)[0] + "/" + a.db
 
     from moto.server import ThreadedMotoServer
     import boto3
 
     s3_port = a.port + 3
-    moto = ThreadedMotoServer(ip_address="127.0.0.1", port=s3_port, verbose=False)
-    moto.start()
-    boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3_port}", region_name="us-east-1",
-                 aws_access_key_id="demo", aws_secret_access_key="demo").create_bucket(Bucket="lanternkeep-demo")
+    moto = None
+    s3_endpoint = a.s3_endpoint or f"http://127.0.0.1:{s3_port}"
+    if not a.s3_endpoint:
+        moto = ThreadedMotoServer(ip_address="127.0.0.1", port=s3_port, verbose=False)
+        moto.start()
+    s3c = boto3.client("s3", endpoint_url=s3_endpoint, region_name="us-east-1",
+                       aws_access_key_id="demo", aws_secret_access_key="demo")
+    if "lanternkeep-demo" not in [b["Name"] for b in s3c.list_buckets().get("Buckets", [])]:
+        s3c.create_bucket(Bucket="lanternkeep-demo")
 
     ctl = LLMControl()
     llm = llm_app(ctl)
@@ -61,7 +70,7 @@ async def main() -> None:
     os.environ.update({
         "DATABASE_URL": db_url, "APP_PASSWORD": "demo-password",
         "ENCRYPTION_KEY": base64.b64encode(b"d" * 32).decode(),
-        "S3_ENDPOINT": f"http://127.0.0.1:{s3_port}", "S3_REGION": "us-east-1", "S3_BUCKET": "lanternkeep-demo",
+        "S3_ENDPOINT": s3_endpoint, "S3_REGION": "us-east-1", "S3_BUCKET": "lanternkeep-demo",
         "S3_ACCESS_KEY_ID": "demo", "S3_SECRET_ACCESS_KEY": "demo", "S3_FORCE_PATH_STYLE": "true",
         "PROVIDER_1_NAME": "Local vLLM (env)", "PROVIDER_1_BASE_URL": f"http://127.0.0.1:{a.port + 1}/v1",
         "PROVIDER_1_API_KEY": "sk-env-demo-0123456789", "PROVIDER_1_MODELS": "mock-chat,mock-embed",
@@ -79,7 +88,8 @@ async def main() -> None:
     try:
         await asyncio.gather(*(s.serve() for s in servers))
     finally:
-        moto.stop()
+        if moto:
+            moto.stop()
 
 
 if __name__ == "__main__":
