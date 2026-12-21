@@ -15,8 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-for _k in ("NO_PROXY", "no_proxy"):
-    os.environ[_k] = "127.0.0.1,localhost"
+# Local dev: drop any proxy variables so calls to 127.0.0.1 mocks go direct.
+for _k in [k for k in os.environ if k.lower().endswith("_proxy")]:
+    del os.environ[_k]
 
 import psycopg  # noqa: E402
 import uvicorn  # noqa: E402
