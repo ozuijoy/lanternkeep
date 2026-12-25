@@ -15,7 +15,10 @@
       <button id="sidebar-close" class="icon-btn mobile-only" data-i18n-title="common.close" data-i18n-aria-label="common.close">&#x2715;</button>
     </div>
     <button id="new-chat" class="primary wide" data-i18n="chat.new"></button>
-    <input id="conv-search" type="search" data-i18n-placeholder="chat.search_placeholder" data-i18n-aria-label="chat.search_placeholder">
+    <div class="row search-row">
+      <input id="conv-search" type="search" data-i18n-placeholder="chat.search_placeholder" data-i18n-aria-label="chat.search_placeholder">
+      <button type="button" id="msg-search-btn" class="icon-btn small" data-i18n-title="search.open" data-i18n-aria-label="search.open">&#x2315;</button>
+    </div>
     <div class="side-scroll">
       <div class="side-head">
         <span data-i18n="projects.title"></span>
@@ -42,16 +45,26 @@
       <button id="sidebar-open" class="icon-btn mobile-only" data-i18n-title="chat.conversations" data-i18n-aria-label="chat.conversations">&#x2630;</button>
       <h2 id="chat-title" class="chat-title"></h2>
       <span id="chat-project" class="badge project-badge hidden"></span>
+      <div id="mode-toggle" class="seg" role="group" data-i18n-aria-label="mode.label">
+        <button type="button" id="mode-build" data-mode="build" data-i18n="mode.build" data-i18n-title="mode.build_hint"></button>
+        <button type="button" id="mode-plan" data-mode="plan" data-i18n="mode.plan" data-i18n-title="mode.plan_hint"></button>
+      </div>
+      <span id="usage-total" class="usage-total muted small hidden"></span>
       <span id="ctx-size" class="ctx-size muted small hidden"></span>
+      <select id="agent-select" class="hidden" data-i18n-aria-label="agents.select" data-i18n-title="agents.select"></select>
       <select id="model-select" data-i18n-aria-label="chat.model" data-i18n-title="chat.model"></select>
       <details class="menu" id="export-menu">
-        <summary class="button ghost" data-i18n="chat.export"></summary>
+        <summary class="button ghost" data-i18n="chat.more"></summary>
         <div class="menu-list" role="menu">
+          <button type="button" role="menuitem" class="menu-item" id="menu-search" data-i18n="search.open"></button>
+          <button type="button" role="menuitem" class="menu-item" id="menu-compact" data-i18n="compact.now"></button>
+          <button type="button" role="menuitem" class="menu-item" id="menu-artifacts" data-i18n="artifacts.list"></button>
+          <button type="button" role="menuitem" class="menu-item" id="menu-share" data-i18n="share.menu"></button>
           <button type="button" role="menuitem" class="menu-item" id="export-md" data-i18n="chat.export_md"></button>
           <button type="button" role="menuitem" class="menu-item" id="export-json" data-i18n="chat.export_json"></button>
         </div>
       </details>
-      <button id="conv-settings-btn" class="ghost" data-i18n="chat.conv_settings"></button>
+      <button id="conv-settings-btn" class="icon-btn" data-i18n-title="chat.conv_settings" data-i18n-aria-label="chat.conv_settings">&#x2699;</button>
     </header>
     <div id="banner" class="banner hidden" role="status"></div>
     <section id="messages" class="messages" aria-live="polite">
@@ -62,14 +75,76 @@
     </section>
     <div id="todo-bar" class="todo-bar hidden"></div>
     <div id="attached-bar" class="attached-bar hidden"></div>
+    <div id="composer-chips" class="composer-chips hidden"></div>
     <form id="composer" class="composer">
+      <ul id="slash-menu" class="slash-menu hidden" role="listbox" data-i18n-aria-label="slash.title"></ul>
       <button type="button" id="attach-btn" class="icon-btn attach-icon" data-i18n-title="chat.attach" data-i18n-aria-label="chat.attach"></button>
+      <button type="button" id="image-btn" class="icon-btn image-icon" data-i18n-title="images.add" data-i18n-aria-label="images.add"></button>
+      <input type="file" id="image-input" class="hidden" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
       <textarea id="input" rows="1" data-i18n-placeholder="chat.input_placeholder" data-i18n-aria-label="chat.input_placeholder"></textarea>
       <button type="submit" id="send-btn" class="primary" data-i18n="chat.send"></button>
       <button type="button" id="stop-btn" class="danger hidden" data-i18n="chat.stop"></button>
     </form>
   </main>
+
+  <aside id="artifact-pane" class="artifact-pane hidden" data-i18n-aria-label="artifacts.pane">
+    <div class="ap-head">
+      <div class="ap-title-row">
+        <strong id="ap-title" class="ap-title"></strong>
+        <span id="ap-type" class="badge"></span>
+        <span class="ap-ver">
+          <button type="button" id="ap-prev" class="icon-btn small" data-i18n-title="versions.prev" data-i18n-aria-label="versions.prev">&#x2039;</button>
+          <span id="ap-ver-label" class="ver-label"></span>
+          <button type="button" id="ap-next" class="icon-btn small" data-i18n-title="versions.next" data-i18n-aria-label="versions.next">&#x203A;</button>
+        </span>
+        <span class="grow"></span>
+        <button type="button" id="ap-close" class="icon-btn" data-i18n-title="common.close" data-i18n-aria-label="common.close">&#x2715;</button>
+      </div>
+      <div class="ap-tool-row">
+        <div class="seg" role="tablist">
+          <button type="button" id="ap-tab-preview" role="tab" data-i18n="artifacts.preview"></button>
+          <button type="button" id="ap-tab-code" role="tab" data-i18n="artifacts.code"></button>
+        </div>
+        <span class="grow"></span>
+        <button type="button" id="ap-copy" class="ghost small" data-i18n="chat.copy"></button>
+        <button type="button" id="ap-download" class="ghost small" data-i18n="artifacts.download"></button>
+        <button type="button" id="ap-save" class="ghost small" data-i18n="artifacts.save"></button>
+      </div>
+    </div>
+    <div id="ap-body" class="ap-body"></div>
+  </aside>
 </div>
+
+<!-- Artifacts of this chat -->
+<dialog id="artifacts-dialog" class="dialog">
+  <form method="dialog">
+    <h3 data-i18n="artifacts.list"></h3>
+    <ul id="artifacts-list" class="pick-list"></ul>
+    <p id="artifacts-empty" class="muted small hidden" data-i18n="artifacts.none"></p>
+    <div class="dialog-actions"><button value="close" class="primary" data-i18n="common.close"></button></div>
+  </form>
+</dialog>
+
+<!-- Share a read-only link -->
+<dialog id="share-dialog" class="dialog medium">
+  <form method="dialog" id="share-form">
+    <h3 data-i18n="share.title"></h3>
+    <p class="muted small" data-i18n="share.hint"></p>
+    <div class="row">
+      <label for="share-expiry" class="inline-label" data-i18n="share.expiry"></label>
+      <select id="share-expiry">
+        <option value="" data-i18n="share.expiry_never"></option>
+        <option value="1" data-i18n="share.expiry_1"></option>
+        <option value="7" data-i18n="share.expiry_7"></option>
+        <option value="30" data-i18n="share.expiry_30"></option>
+      </select>
+      <button type="button" id="share-create" class="primary" data-i18n="share.create"></button>
+    </div>
+    <ul id="share-list" class="item-list compact share-list"></ul>
+    <p id="share-empty" class="muted small hidden" data-i18n="share.none"></p>
+    <div class="dialog-actions"><button value="close" class="ghost" data-i18n="common.close"></button></div>
+  </form>
+</dialog>
 
 <!-- Per-conversation settings -->
 <dialog id="conv-dialog" class="dialog">
@@ -128,6 +203,7 @@
     <input id="pj-name" maxlength="100" required>
     <label for="pj-instructions" data-i18n="projects.instructions"></label>
     <textarea id="pj-instructions" rows="5" data-i18n-placeholder="projects.instructions_hint"></textarea>
+    <div id="pj-capacity" class="capacity hidden"></div>
     <label for="pj-model" data-i18n="projects.model"></label>
     <select id="pj-model"></select>
     <label class="check top-gap"><input type="checkbox" id="pj-global"> <span data-i18n="projects.use_global_files"></span></label>
@@ -216,6 +292,19 @@
   </form>
 </dialog>
 
+<!-- Search message text across chats -->
+<dialog id="search-dialog" class="dialog medium">
+  <form method="dialog" id="search-form">
+    <h3 data-i18n="search.title"></h3>
+    <input id="msg-search-input" type="search" autocomplete="off" data-i18n-placeholder="search.placeholder" data-i18n-aria-label="search.placeholder">
+    <p id="msg-search-status" class="muted small"></p>
+    <ul id="msg-search-results" class="search-results"></ul>
+    <div class="dialog-actions">
+      <button value="close" class="ghost" data-i18n="common.close"></button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Settings -->
 <dialog id="settings-dialog" class="dialog large">
   <div class="settings-wrap">
@@ -225,6 +314,8 @@
       <button data-tab="search" data-i18n="settings.tab_search"></button>
       <button data-tab="skills" data-i18n="settings.tab_skills"></button>
       <button data-tab="tools" data-i18n="settings.tab_tools"></button>
+      <button data-tab="agents" data-i18n="settings.tab_agents"></button>
+      <button data-tab="prompts" data-i18n="settings.tab_prompts"></button>
       <button data-tab="tasks" data-i18n="settings.tab_tasks"></button>
       <button data-tab="mcp" data-i18n="settings.tab_mcp"></button>
       <button data-tab="memory" data-i18n="settings.tab_memory"></button>
@@ -258,6 +349,22 @@
           <div><label for="s-memcap" data-i18n="settings.memory_inject_chars"></label><input id="s-memcap" type="number" min="0" max="50000" step="100"></div>
           <div><label for="s-rrcand" data-i18n="settings.rerank_candidates"></label><input id="s-rrcand" type="number" min="5" max="100" step="1"></div>
         </div>
+        <fieldset class="plain">
+          <legend data-i18n="compact.settings"></legend>
+          <label class="check"><input type="checkbox" id="s-autocompact"> <span data-i18n="compact.auto"></span></label>
+          <p class="muted small hint" data-i18n="compact.auto_hint"></p>
+          <div class="grid2">
+            <div><label for="s-compact-thr" data-i18n="compact.threshold"></label><input id="s-compact-thr" type="number" min="30" max="95" step="5"></div>
+            <div><label for="s-ctxwin" data-i18n="compact.default_window"></label><input id="s-ctxwin" type="number" min="1024" step="1024"></div>
+          </div>
+        </fieldset>
+        <fieldset class="plain">
+          <legend data-i18n="usage.prices"></legend>
+          <p class="muted small" data-i18n="usage.prices_hint"></p>
+          <label for="s-currency" data-i18n="usage.currency"></label>
+          <input id="s-currency" maxlength="8" class="short-input">
+          <div id="model-info-table" class="model-info"></div>
+        </fieldset>
         <div class="actions"><button id="s-general-save" class="primary" data-i18n="common.save"></button></div>
       </section>
 
@@ -456,6 +563,63 @@
           <select id="files-scope"></select>
         </div>
         <div id="files-browser" class="file-browser"></div>
+      </section>
+
+      <section data-panel="agents">
+        <h3 data-i18n="settings.tab_agents"></h3>
+        <p class="muted small" data-i18n="agents.hint"></p>
+        <ul id="agent-list" class="item-list"></ul>
+        <p id="agent-empty" class="muted small hidden" data-i18n="agents.none"></p>
+        <h4 id="ag-heading" data-i18n="agents.add"></h4>
+        <form id="agent-form" class="stack">
+          <input type="hidden" id="ag-id">
+          <label for="ag-name" data-i18n="agents.name"></label>
+          <input id="ag-name" maxlength="100" required>
+          <label for="ag-desc" data-i18n="agents.description"></label>
+          <input id="ag-desc" maxlength="500">
+          <label for="ag-prompt" data-i18n="agents.system_prompt"></label>
+          <textarea id="ag-prompt" rows="5" data-i18n-placeholder="agents.system_prompt_hint"></textarea>
+          <label for="ag-model" data-i18n="agents.model"></label>
+          <select id="ag-model"></select>
+          <fieldset class="plain">
+            <legend data-i18n="agents.toolset"></legend>
+            <label class="check"><input type="radio" name="ag-tools-mode" value="all" id="ag-tools-all" checked> <span data-i18n="agents.tools_all"></span></label>
+            <label class="check"><input type="radio" name="ag-tools-mode" value="custom" id="ag-tools-custom"> <span data-i18n="agents.tools_custom"></span></label>
+            <div id="ag-tool-list" class="pick-grid"></div>
+            <label class="check"><input type="checkbox" id="ag-mcp" checked> <span data-i18n="agents.mcp"></span></label>
+          </fieldset>
+          <details id="ag-perm-details" class="perm-details">
+            <summary data-i18n="agents.permissions"></summary>
+            <p class="muted small" data-i18n="agents.permissions_hint"></p>
+            <div id="ag-perm-box" class="perm-box"></div>
+          </details>
+          <div class="actions">
+            <button type="button" id="ag-cancel" class="ghost hidden" data-i18n="common.cancel"></button>
+            <button type="submit" id="ag-save" class="primary" data-i18n="common.save"></button>
+          </div>
+        </form>
+      </section>
+
+      <section data-panel="prompts">
+        <h3 data-i18n="settings.tab_prompts"></h3>
+        <p class="muted small" data-i18n="prompts.hint"></p>
+        <ul id="prompt-list" class="item-list"></ul>
+        <p id="prompt-empty" class="muted small hidden" data-i18n="prompts.none"></p>
+        <h4 id="pt-heading" data-i18n="prompts.add"></h4>
+        <form id="prompt-form" class="stack">
+          <input type="hidden" id="pt-index">
+          <label for="pt-name" data-i18n="prompts.name"></label>
+          <input id="pt-name" maxlength="32" class="mono-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="prompts.name_hint">
+          <label for="pt-desc" data-i18n="prompts.description"></label>
+          <input id="pt-desc" maxlength="200">
+          <label for="pt-body" data-i18n="prompts.body"></label>
+          <textarea id="pt-body" rows="6" data-i18n-placeholder="prompts.body_hint"></textarea>
+          <p class="muted small hint" data-i18n="prompts.body_help"></p>
+          <div class="actions">
+            <button type="button" id="pt-cancel" class="ghost hidden" data-i18n="common.cancel"></button>
+            <button type="submit" id="pt-save" class="primary" data-i18n="common.save"></button>
+          </div>
+        </form>
       </section>
 
       <section data-panel="backup">

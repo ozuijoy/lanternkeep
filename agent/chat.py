@@ -166,23 +166,26 @@ class ConversationStore:
         )
 
     async def create(self, title: str = "", system_prompt: str = "", model: str = "", project_id: str | None = None,
-                     mode: str = "build") -> dict[str, Any]:
+                     mode: str = "build", profile_id: str | None = None) -> dict[str, Any]:
         cid = uuid.uuid4().hex
         project_id = project_id or None
         if project_id:
             await self.svc.projects.get(project_id)
+        profile_id = profile_id or None
+        if profile_id:
+            await self.svc.profiles.get(profile_id)
         if mode not in MODES:
             raise AppError("request.invalid", 400)
         await self.db.execute(
-            "INSERT INTO conversations (id, title, system_prompt, model, project_id, mode) VALUES (%s,%s,%s,%s,%s,%s)",
-            (cid, (title or "")[:200], system_prompt or "", model or "", project_id, mode),
+            "INSERT INTO conversations (id, title, system_prompt, model, project_id, mode, profile_id) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (cid, (title or "")[:200], system_prompt or "", model or "", project_id, mode, profile_id),
         )
         return await self.get_meta(cid)
 
     async def get_meta(self, cid: str) -> dict[str, Any]:
         row = await self.db.fetchrow(
-            "SELECT id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from, created_at, updated_at "
-            "FROM conversations WHERE id=%s",
+            "SELECT id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from, profile_id, created_at, "
+            "updated_at FROM conversations WHERE id=%s",
             (cid,),
         )
         if not row:
@@ -213,6 +216,7 @@ class ConversationStore:
         conv["versions"] = await self.versions(cid)
         conv["changes"] = await self.svc.changes.summary(cid)
         conv["usage"] = usage_totals(msgs)
+        conv["artifacts"] = await self.svc.artifacts.list(cid)
         return conv
 
     async def versions(self, cid: str) -> dict[str, dict[str, int]]:
@@ -298,6 +302,14 @@ class ConversationStore:
                 await self.svc.projects.get(pid)
             sets.append("project_id=%s")
             params.append(pid)
+        if "profile_id" in data:  # "" or None = the default agent
+            prof = data["profile_id"] or None
+            if prof is not None and not isinstance(prof, str):
+                raise AppError("request.invalid", 400)
+            if prof:
+                await self.svc.profiles.get(prof)
+            sets.append("profile_id=%s")
+            params.append(prof)
         if sets:
             await self.db.execute(
                 f"UPDATE conversations SET {', '.join(sets)}, updated_at=now() WHERE id=%s", (*params, cid)
@@ -316,8 +328,9 @@ class ConversationStore:
         async with self.db.connection() as conn:
             async with conn.transaction():
                 await conn.execute(
-                    """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from)
-                       SELECT %s, %s, system_prompt, model, project_id, todos, mode, true, id FROM conversations WHERE id=%s""",
+                    """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from,
+                                                  profile_id)
+                       SELECT %s, %s, system_prompt, model, project_id, todos, mode, true, id, profile_id FROM conversations WHERE id=%s""",
                     (new_id, title, cid))
                 old_ids = [r["id"] for r in await (await conn.execute(
                     f"SELECT id FROM messages WHERE conversation_id=%s AND id <= %s AND {ON_PATH} ORDER BY id",
@@ -331,6 +344,7 @@ class ConversationStore:
                 new_ids = [r["id"] for r in await (await conn.execute(
                     "SELECT id FROM messages WHERE conversation_id=%s ORDER BY id", (new_id,))).fetchall()]
                 await remap_summaries(conn, new_id, dict(zip(old_ids, new_ids)))
+                await self.svc.artifacts.copy_for_fork(conn, cid, new_id, upto_message_id)
                 await conn.execute(
                     "INSERT INTO conversation_files (conversation_id, file_id) SELECT %s, file_id FROM conversation_files "
                     "WHERE conversation_id=%s", (new_id, cid))
@@ -413,11 +427,12 @@ class Engine:
         return model
 
     async def start(self, cid: str, text: str, unattended: bool = False, task_id: str | None = None,
-                    model: str | None = None) -> str:
+                    model: str | None = None, images: list[str] | None = None) -> str:
         """Add a user message and answer it. `model` answers this one turn with another model
-        (the chat's own model stays as it is)."""
+        (the chat's own model stays as it is). `images` are ids of uploaded images (vision input)."""
         text = (text or "").strip()
-        if not text:
+        refs = await self.svc.images.refs(images)
+        if not text and not refs:
             raise AppError("chat.empty_message", 400)
         if len(text) > 200_000:
             raise AppError("chat.message_too_long", 400)
@@ -432,8 +447,8 @@ class Engine:
         async with self.db.connection() as conn:
             async with conn.transaction():
                 cur = await conn.execute(
-                    "INSERT INTO messages (conversation_id, role, content) VALUES (%s,'user',%s) RETURNING id", (cid, text)
-                )
+                    "INSERT INTO messages (conversation_id, role, content, meta) VALUES (%s,'user',%s,%s) RETURNING id",
+                    (cid, text, Jsonb({"images": refs} if refs else {})))
                 umid = (await cur.fetchone())["id"]
                 await conn.execute(
                     "INSERT INTO generations (id, conversation_id, status, unattended, task_id, user_message_id, model) "
@@ -441,7 +456,7 @@ class Engine:
                     (gid, cid, unattended, task_id, umid, model),
                 )
                 title_sql = ", title=%s" if not conv["title"] else ""
-                params: tuple[Any, ...] = ((" ".join(text.split()))[:60], cid) if not conv["title"] else (cid,)
+                params: tuple[Any, ...] = ((" ".join(text.split()))[:60] or "\u2026", cid) if not conv["title"] else (cid,)
                 await conn.execute(f"UPDATE conversations SET updated_at=now(){title_sql} WHERE id=%s", params)
         self._launch(gid, cid, resume=False)
         return gid
@@ -644,11 +659,14 @@ class Engine:
     async def _context(self, conv: dict[str, Any]) -> dict[str, Any]:
         """Per-chat context: its project (if any) and the skills it may use."""
         project = await self.svc.projects.maybe(conv.get("project_id"))
-        return {"project": project, "skills": await self.svc.skills.available(project), "conversation_id": conv["id"]}
+        return {"project": project, "skills": await self.svc.skills.available(project), "conversation_id": conv["id"],
+                "profile": await self.svc.profiles.maybe(conv.get("profile_id"))}
 
     async def _model_ref(self, conv: dict[str, Any], ctx: dict[str, Any] | None = None, gen_model: str = "") -> str:
         project = (ctx or {}).get("project") if ctx is not None else await self.svc.projects.maybe(conv.get("project_id"))
-        ref = gen_model or conv.get("model") or (project or {}).get("model") or await self.svc.settings.get("default_chat_model")
+        profile = (ctx or {}).get("profile") if ctx is not None else await self.svc.profiles.maybe(conv.get("profile_id"))
+        ref = gen_model or conv.get("model") or (profile or {}).get("model") or (project or {}).get("model") or \
+            await self.svc.settings.get("default_chat_model")
         if not ref:
             raise AppError("model.not_configured", 400)
         return ref
@@ -672,6 +690,9 @@ class Engine:
             if project["instructions"].strip():
                 head += " Project instructions:\n" + project["instructions"].strip()
             parts.append(head)
+        profile = ctx.get("profile")
+        if profile and (profile.get("system_prompt") or "").strip():
+            parts.append(f'You are acting as the agent profile "{profile["name"]}":\n' + profile["system_prompt"].strip())
         if conv.get("system_prompt", "").strip():
             parts.append(conv["system_prompt"].strip())
         cap = int(await self.svc.settings.get("memory_inject_chars") or 0)
@@ -750,9 +771,19 @@ class Engine:
                        "context; rely on it):\n" + (summary["content"] or ""))
         out: list[dict[str, Any]] = [{"role": "system", "content": system}]
         open_ids: set[str] = set()
+        vision = bool((ctx or {}).get("vision"))
         for r in rows:
             if r["role"] == "user":
-                out.append({"role": "user", "content": r["content"]})
+                refs = (r["meta"] or {}).get("images") or []
+                if refs and vision:
+                    parts: list[dict[str, Any]] = [{"type": "text", "text": r["content"] or ""}] if r["content"] else []
+                    parts += [{"type": "image_url", "image_url": {"url": u}} for u in await self.svc.images.data_urls(refs)]
+                    out.append({"role": "user", "content": parts})
+                elif refs:
+                    out.append({"role": "user", "content": (r["content"] or "") + f"\n\n[The user attached {len(refs)} image(s), "
+                                "but the current model is not marked as vision-capable, so they are not shown to you.]"})
+                else:
+                    out.append({"role": "user", "content": r["content"]})
             elif r["role"] == "assistant":
                 tcs = r["tool_calls"] or []
                 if not r["content"] and not tcs:
@@ -897,6 +928,7 @@ class Engine:
                         "mode": conv.get("mode") or "build", "gen_model": gen.get("model") or ""})
             ref = await self._model_ref(conv, ctx, ctx["gen_model"])
             provider, model = await self.svc.providers.resolve(ref)
+            ctx["vision"] = await self.svc.providers.has_tag(ref, "vision")
             box = await build_toolbox(self.svc, ctx)
             temperature = float(await self.svc.settings.get("temperature"))
             max_tokens = int(await self.svc.settings.get("max_tokens") or 0) or None
@@ -1068,7 +1100,7 @@ class Engine:
     @staticmethod
     def _mutating(name: str, args: dict[str, Any]) -> bool:
         """Calls that change something run one at a time, in order; the others may run side by side."""
-        if name in FILE_CHANGING or name in ("todo_write", "memory_save", "memory_delete") or is_mcp(name):
+        if name in FILE_CHANGING or name in ("todo_write", "memory_save", "memory_delete", "artifact") or is_mcp(name):
             return True
         return name == "http_request" and str(args.get("method") or "GET").upper() not in SAFE_METHODS
 
@@ -1160,7 +1192,7 @@ class Engine:
         live.publish({"type": "tool_running", "tool_call_id": call["id"], "name": name})
         if is_mcp(name):
             return await run_mcp_tool(self.svc, box, name, args)
-        return await run_auto_tool(self.svc, name, args, live.conversation_id, ctx)
+        return await run_auto_tool(self.svc, name, args, live.conversation_id, {**ctx, "tool_call_id": call["id"]})
 
     async def _after_tool(self, live: Live, name: str) -> None:
         if name == "todo_write":

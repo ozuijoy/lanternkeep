@@ -199,6 +199,22 @@ TOOLS: dict[str, dict[str, Any]] = {
     "memory_delete": {"group": "memory", "modes": PROPOSE, "default": "allow", "spec": {
         "description": "Propose deleting a saved memory by id. The user must confirm.",
         "parameters": _obj({"id": {"type": "integer", "description": "Memory id."}}, ["id"])}},
+    "artifact": {"group": "utility", "modes": STD, "default": "allow", "spec": {
+        "description": (
+            "Publish an artifact: standalone content the user sees in a side pane next to the chat, where they can "
+            "preview it, switch versions, copy it, download it or save it to their files. Use it for substantial, "
+            "self-contained output (an HTML page or small app, an SVG image, a Markdown document, a Mermaid diagram, "
+            "or a code file), not for short snippets or ordinary answers. HTML must be one complete page with inline "
+            "CSS and JavaScript; it runs in a sandbox without network access. To change an artifact, call this again "
+            "with the same id and the complete new content: it becomes the next version. Mention the artifact briefly "
+            "in your reply instead of repeating its content."),
+        "parameters": _obj({
+            "id": {"type": "string", "description": "Short identifier such as pricing-page; reuse it to publish a new version."},
+            "type": {"type": "string", "enum": ["html", "svg", "markdown", "mermaid", "code"], "description": "Kind of content."},
+            "title": {"type": "string", "description": "Title shown to the user."},
+            "content": {"type": "string", "description": "The complete content of this version."},
+            "language": {"type": "string", "description": "For type=code: the language, e.g. python."},
+        }, ["id", "type", "title", "content"])}},
     "load_skill": {"group": "skills", "modes": STD, "default": "allow", "spec": {
         "description": (
             "Load the full instructions of a skill listed under 'Available skills' in the system prompt. "
@@ -212,7 +228,8 @@ FILE_CHANGING = {"file_write", "file_edit", "file_delete", "file_move", "folder_
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 # Plan mode (read-only): only these tools are offered; http_request only for GET/HEAD; no MCP tools.
 PLAN_TOOLS = {"knowledge_search", "file_list", "file_read", "file_search", "web_search", "web_fetch", "http_request",
-              "calculator", "current_time", "conversation_search", "todo_write", "todo_read", "memory_list", "load_skill"}
+              "calculator", "current_time", "conversation_search", "todo_write", "todo_read", "memory_list", "load_skill",
+              "artifact"}
 DISABLED_RESULT = "This tool is turned off in the user's tool permissions."
 
 
@@ -253,12 +270,20 @@ async def build_toolbox(svc: "Services", ctx: dict[str, Any] | None = None) -> T
     ctx = ctx or {}
     glob = await global_permissions(svc)
     proj = (ctx.get("project") or {}).get("tool_permissions") or {}
+    profile = ctx.get("profile") or None
+    if profile:  # an agent profile: its own toolset, and its permission overrides above the project's
+        from ..extras import layer_permissions
+
+        proj = layer_permissions(proj, profile.get("tool_permissions"))
+    allowed = set(profile["tools"]) if profile and profile.get("tools") is not None else None
     search_ok = web.search_ready(*await search_config(svc))
     plan = ctx.get("mode") == "plan"
     specs: list[dict[str, Any]] = []
     modes: dict[str, str] = {}
     for name, meta in TOOLS.items():
         if plan and name not in PLAN_TOOLS:
+            continue
+        if allowed is not None and name not in allowed:
             continue
         if name == "web_search" and not search_ok:
             continue
@@ -273,7 +298,7 @@ async def build_toolbox(svc: "Services", ctx: dict[str, Any] | None = None) -> T
             continue
         modes[name] = mode
         specs.append({"type": "function", "function": {"name": name, **meta["spec"]}})
-    if plan:
+    if plan or (profile and not profile.get("mcp", True)):
         return ToolBox(specs, {}, modes)
     mcp_specs, mapping = await svc.mcp.tool_specs()
     kept: dict[str, tuple[str, str]] = {}
@@ -361,6 +386,10 @@ async def run_auto_tool(
             return _dump({"items": (await svc.conversations.get_meta(conversation_id)).get("todos") or []})
         if name == "run_python":
             return _dump(await run_python(svc, args, ctx))
+        if name == "artifact":
+            a = await svc.artifacts.publish(conversation_id, args, ctx.get("tool_call_id"))
+            return _dump({"ok": True, "artifact_id": a["id"], "id": a["key"], "version": a["version"], "type": a["type"],
+                          "title": a["title"], "message": "Shown to the user in the artifact pane."})
         fn = {"file_list": kb.file_list, "file_read": kb.file_read, "file_search": kb.file_search,
               "file_write": kb.file_write, "file_edit": kb.file_edit, "file_delete": kb.file_delete,
               "file_move": kb.file_move, "folder_create": kb.folder_create}.get(name)

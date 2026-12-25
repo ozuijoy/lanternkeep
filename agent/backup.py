@@ -2,6 +2,7 @@
 (they are omitted entirely; re-enter API keys after importing on another instance)."""
 from __future__ import annotations
 
+import base64
 import datetime as dt
 from typing import Any
 
@@ -14,14 +15,17 @@ from .permissions import TASK_POLICIES, UNATTENDED, clean_map
 from .scheduler import clean_schedule, next_run, tzinfo
 from .settings_store import DEFAULTS
 from .chat import remap_summaries
+from .extras import ARTIFACT_TYPES, IMAGE_MAX, artifact_key, sniff_image
 from .tools import BUILTIN_MODES
 
 FORMAT = "lanternkeep-backup"
-VERSION = 5  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
+VERSION = 6  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
 # 3: project tool permissions + unattended policy, conversation todos, scheduled tasks
 # 4: folders (files.path and the folders table, empty folders included), task approval_policy
 # 5: conversation mode (build/plan), branch flag; messages are each chat's active path (archived reply
 #    versions and per-turn undo snapshots stay on the instance); compaction summaries keep their place
+# 6: agent profiles (+ conversations.profile_id), artifacts, images (base64) referenced by messages;
+#    share links are not exported (they belong to the instance that signed them)
 
 
 def _iso(v: Any) -> Any:
@@ -60,11 +64,27 @@ async def export_all(db: Database, include_embeddings: bool = False) -> dict[str
         ],
         "project_skills": await db.fetch("SELECT project_id, skill_id FROM project_skills"),
         "model_tags": await db.fetch("SELECT provider_id, model, tags FROM model_tags"),
+        "agent_profiles": [
+            _row(r) for r in await db.fetch(
+                "SELECT id, name, description, system_prompt, model, tools, mcp, tool_permissions, created_at, updated_at "
+                "FROM agent_profiles ORDER BY name")
+        ],
         "conversations": [
             _row(r) for r in await db.fetch(
-                "SELECT id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from, created_at, "
-                "updated_at FROM conversations"
+                "SELECT id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from, profile_id, "
+                "created_at, updated_at FROM conversations"
             )
+        ],
+        "artifacts": [
+            _row(r) for r in await db.fetch(
+                "SELECT conversation_id, key, version, type, title, language, content, tool_call_id, created_at "
+                "FROM artifacts ORDER BY id")
+        ],
+        "images": [
+            _row(r) for r in await db.fetch(
+                """SELECT i.id, i.mime, i.name, i.size, encode(i.data, 'base64') AS data_b64, i.created_at FROM images i
+                   WHERE EXISTS (SELECT 1 FROM messages m WHERE m.branch_id IS NULL
+                                 AND m.meta->'images' @> jsonb_build_array(jsonb_build_object('id', i.id)))""")
         ],
         "messages": [
             _row(r) for r in await db.fetch(
@@ -173,6 +193,21 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                         (mt["provider_id"], mt["model"], Jsonb(tags)),
                     )
                     bump("model_tags", cur.rowcount)
+                for a in data.get("agent_profiles") or []:  # v6
+                    tools = a.get("tools")
+                    if tools is not None and not (isinstance(tools, list) and all(t in BUILTIN_MODES for t in tools)):
+                        tools = None
+                    try:
+                        perms = clean_map(a.get("tool_permissions") or {}, BUILTIN_MODES, allow_inherit=True)
+                    except AppError:
+                        perms = {}
+                    cur = await conn.execute(
+                        """INSERT INTO agent_profiles (id, name, description, system_prompt, model, tools, mcp, tool_permissions)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                        (a["id"], str(a.get("name") or "Agent")[:100], str(a.get("description") or "")[:500],
+                         a.get("system_prompt") or "", a.get("model") or "", Jsonb(tools) if tools is not None else None,
+                         bool(a.get("mcp", True)), Jsonb(perms)))
+                    bump("agent_profiles", cur.rowcount)
                 new_convs: set[str] = set()
                 for c in data.get("conversations") or []:
                     title = str(c.get("title", ""))
@@ -181,14 +216,15 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                         title, is_branch = title[2:], True
                     cur = await conn.execute(
                         """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, mode, is_branch,
-                                                     branched_from, created_at, updated_at)
+                                                     branched_from, profile_id, created_at, updated_at)
                            VALUES (%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),%s,%s,%s,%s,
+                                   (SELECT id FROM agent_profiles WHERE id=%s),
                                    COALESCE(%s::timestamptz, now()),COALESCE(%s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
                         (c["id"], title, c.get("system_prompt", ""), c.get("model", ""), c.get("project_id"),
                          Jsonb(c.get("todos") if isinstance(c.get("todos"), list) else []),
                          c.get("mode") if c.get("mode") in ("build", "plan") else "build", is_branch, c.get("branched_from"),
-                         c.get("created_at"), c.get("updated_at")),
+                         c.get("profile_id"), c.get("created_at"), c.get("updated_at")),
                     )
                     if cur.rowcount:
                         new_convs.add(c["id"])
@@ -215,6 +251,28 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                     bump("messages", 1)
                 for conv_id, idmap in idmaps.items():  # summaries point at the imported messages
                     await remap_summaries(conn, conv_id, idmap)
+                for a in data.get("artifacts") or []:  # v6, for the conversations this import created
+                    if a.get("conversation_id") not in new_convs or a.get("type") not in ARTIFACT_TYPES:
+                        continue
+                    cur = await conn.execute(
+                        """INSERT INTO artifacts (conversation_id, key, version, type, title, language, content, tool_call_id, created_at)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now())) ON CONFLICT DO NOTHING""",
+                        (a["conversation_id"], artifact_key(a.get("key")), int(a.get("version") or 1), a["type"],
+                         str(a.get("title") or "")[:200], str(a.get("language") or "")[:40], str(a.get("content") or ""),
+                         a.get("tool_call_id"), a.get("created_at")))
+                    bump("artifacts", cur.rowcount)
+                for im in data.get("images") or []:  # v6
+                    try:
+                        raw = base64.b64decode(im.get("data_b64") or "", validate=False)
+                    except (ValueError, TypeError):
+                        continue
+                    mime = sniff_image(raw)
+                    if not mime or len(raw) > IMAGE_MAX:
+                        continue
+                    cur = await conn.execute(
+                        "INSERT INTO images (id, mime, name, size, data) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (str(im["id"])[:64], mime, str(im.get("name") or "")[:200], len(raw), raw))
+                    bump("images", cur.rowcount)
                 existing_mem = {r["content"] for r in await (await conn.execute("SELECT content FROM memories")).fetchall()}
                 for mem in data.get("memories") or []:
                     if mem.get("content") and mem["content"] not in existing_mem:

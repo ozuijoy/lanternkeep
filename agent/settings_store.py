@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "compact_threshold": 0.8,  # fraction of the context window that triggers auto-compaction
     "model_info": {},  # {"<provider_id>::<model>": {"context_window": int, "input_price": float, "output_price": float}}
     "price_currency": "USD",  # label for the per-1M-token prices
+    "prompt_templates": [],  # [{"name": "review", "description": "...", "body": "... {{input}} ..."}] -> /review
 }
 
 SECRET_KEYS = ("jina_api_key", "tavily_api_key", "serper_api_key", "langsearch_api_key")
@@ -120,6 +121,10 @@ def _validate(key: str, value: Any) -> Any:
             return v
         if key == "model_info":
             return clean_model_info(value)
+        if key == "prompt_templates":
+            from .extras import clean_templates
+
+            return clean_templates(value)
         if isinstance(DEFAULTS[key], str):
             if not isinstance(value, str) or len(value) > 100_000:
                 raise ValueError

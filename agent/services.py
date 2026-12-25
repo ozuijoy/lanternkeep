@@ -53,6 +53,12 @@ class Services:
 
         self.changes = ChangeLog(self)
         self.scheduler = Scheduler(self)
+        from .extras import ArtifactStore, ImageStore, ProfileStore, ShareStore
+
+        self.artifacts = ArtifactStore(self)
+        self.images = ImageStore(self)
+        self.profiles = ProfileStore(self)
+        self.shares = ShareStore(self)
         self.db_ready = False
         self._bg: list[asyncio.Task[Any]] = []
 

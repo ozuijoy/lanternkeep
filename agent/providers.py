@@ -15,8 +15,10 @@ from .db import Database, Jsonb
 from .errors import AppError
 
 MODEL_SEP = "::"
-MODEL_TAGS = ("chat", "embedding", "rerank")
+MODEL_TAGS = ("chat", "embedding", "rerank", "vision")  # vision: a chat model that accepts images
 _RERANK_RE = re.compile(r"rerank", re.I)
+_VISION_RE = re.compile(r"vision|-vl\b|vl-|llava|pixtral|gpt-4o|gpt-4\.1|gpt-5|claude-(3|sonnet|opus|haiku)|gemini|"
+                        r"qwen2(\.5)?-vl|internvl|minicpm-v|moondream|glm-4v|gemma-3", re.I)
 _EMBED_RE = re.compile(r"embed|^bge-(?!.*rerank)|(^|/)(e5|gte|bge)-|^jina-clip|colbert", re.I)
 
 
@@ -26,6 +28,8 @@ def infer_tags(model: str) -> list[str]:
         return ["rerank"]
     if _EMBED_RE.search(model):
         return ["embedding"]
+    if _VISION_RE.search(model):
+        return ["chat", "vision"]
     return ["chat"]
 
 
@@ -186,6 +190,11 @@ class ProviderStore:
         return await self.get(pid), model
 
     # ------------------------------------------------------------ model tags
+    async def has_tag(self, ref: str, tag: str) -> bool:
+        pid, model = split_model_ref(ref)
+        row = await self.db.fetchrow("SELECT tags FROM model_tags WHERE provider_id=%s AND model=%s", (pid, model))
+        return tag in (list(row["tags"] or []) if row else infer_tags(model))
+
     async def tags_map(self) -> dict[tuple[str, str], list[str]]:
         rows = await self.db.fetch("SELECT provider_id, model, tags FROM model_tags")
         return {(r["provider_id"], r["model"]): list(r["tags"] or []) for r in rows}

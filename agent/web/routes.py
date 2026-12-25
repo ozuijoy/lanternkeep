@@ -247,6 +247,7 @@ class ConversationBody(BaseModel):
     model: str | None = Field(default=None, max_length=400)
     project_id: str | None = Field(default=None, max_length=64)
     mode: str | None = Field(default=None, max_length=10)
+    profile_id: str | None = Field(default=None, max_length=64)
 
 
 @router.get("/api/conversations")
@@ -257,7 +258,7 @@ async def list_conversations(request: Request, q: str = "", project: str = "") -
 @router.post("/api/conversations")
 async def create_conversation(body: ConversationBody, request: Request) -> dict[str, Any]:
     return await S(request).conversations.create(body.title or "", body.system_prompt or "", body.model or "", body.project_id,
-                                                 body.mode or "build")
+                                                 body.mode or "build", body.profile_id)
 
 
 @router.get("/api/conversations/{cid}")
@@ -277,13 +278,14 @@ async def delete_conversation(cid: str, request: Request) -> dict[str, Any]:
 
 
 class MessageBody(BaseModel):
-    content: str = Field(max_length=200_000)
+    content: str = Field(default="", max_length=200_000)
     model: str | None = Field(default=None, max_length=400)  # answer this turn with another model
+    images: list[str] | None = Field(default=None, max_length=8)  # ids from POST /api/images
 
 
 @router.post("/api/conversations/{cid}/messages")
 async def send_message(cid: str, body: MessageBody, request: Request) -> dict[str, Any]:
-    gid = await S(request).engine.start(cid, body.content, model=body.model)
+    gid = await S(request).engine.start(cid, body.content, model=body.model, images=body.images)
     return {"generation_id": gid}
 
 

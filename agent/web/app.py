@@ -15,6 +15,7 @@ from ..config import STATIC_DIR, Config
 from ..errors import AppError
 from ..services import Services
 from .routes import router
+from .routes_v5 import router as router_v5
 from .compress import JSONGzipMiddleware
 from .static import StaticAssets
 
@@ -22,7 +23,7 @@ log = logging.getLogger("agent.web")
 
 LOCALE_COOKIE = "lang"
 PUBLIC_PATHS = {"/healthz", "/login", "/api/login", "/api/logout", "/api/session", "/api/locale"}
-PUBLIC_PREFIXES = ("/static/", "/api/i18n/")
+PUBLIC_PREFIXES = ("/static/", "/api/i18n/", "/s/", "/api/share/")  # share links are public and read-only
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
@@ -110,8 +111,19 @@ def create_app(cfg: Config) -> FastAPI:
         return JSONResponse(await error_body(request, "internal"), status_code=500)
 
     app.include_router(router)
+    app.include_router(router_v5)
     app.add_middleware(JSONGzipMiddleware)
     app.state.assets = StaticAssets(STATIC_DIR)
+    app.state.vendor = StaticAssets(STATIC_DIR / "vendor")
+
+    @app.get("/static/vendor/{name}")
+    async def vendor_file(name: str, request: Request):
+        """Third-party bundles loaded only inside artifact previews (Mermaid)."""
+        resp = app.state.vendor.response(request, name)
+        if resp is None:
+            raise StarletteHTTPException(404)
+        resp.headers["Access-Control-Allow-Origin"] = "*"  # sandboxed previews have an opaque origin
+        return resp
 
     @app.get("/static/{name:path}")
     async def static_file(name: str, request: Request):
