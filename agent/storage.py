@@ -41,7 +41,11 @@ class Storage:
         return self._client
 
     def key_for(self, file_id: str) -> str:
-        return f"{self.cfg.s3_prefix}/files/{file_id}" if self.cfg.s3_prefix else f"files/{file_id}"
+        return self.key("files", file_id)
+
+    def key(self, kind: str, oid: str) -> str:
+        """Object key for a kind of object: files/<id>, images/<id>, snapshots/<id>."""
+        return f"{self.cfg.s3_prefix}/{kind}/{oid}" if self.cfg.s3_prefix else f"{kind}/{oid}"
 
     async def upload_fileobj(self, fileobj: IO[bytes], key: str, content_type: str) -> None:
         client = self._c()

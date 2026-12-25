@@ -86,6 +86,8 @@ class Config:
     log_level: str = "info"
     env_providers: list[EnvProvider] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
+    config_notes: list[str] = field(default_factory=list)
+    port_source: str = "default"
 
     @property
     def s3_enabled(self) -> bool:
@@ -97,11 +99,25 @@ def load_config(env_file: str | None = ".env") -> Config:
         load_dotenv(env_file)
     e = os.environ.get
     c = Config()
-    c.host = e("HOST", "0.0.0.0") or "0.0.0.0"
-    c.port = _int(e("SERVER_PORT") or e("PORT"), 8080)
+    # Always listen on every interface: a platform may set HOST to its own hostname, which would
+    # leave the app unreachable from the platform's router.
+    c.host = "0.0.0.0"
+    errors: list[str] = []
+    notes: list[str] = []
+    port_env, server_port_env = (e("PORT") or "").strip(), (e("SERVER_PORT") or "").strip()
+    c.port, c.port_source = 8080, "default"
+    for name, raw in (("PORT", port_env), ("SERVER_PORT", server_port_env)):  # the platform's PORT wins
+        if not raw:
+            continue
+        v = _int(raw, -1)
+        if 1 <= v <= 65535:
+            c.port, c.port_source = v, name
+            break
+        errors.append(f"{name}={raw!r} is not a valid port; ignored")
+    if port_env and server_port_env and port_env != server_port_env:
+        notes.append(f"PORT={port_env} and SERVER_PORT={server_port_env} differ; listening on {c.port} ({c.port_source})")
     c.database_url = (e("DATABASE_URL") or "").strip()
     c.app_password = e("APP_PASSWORD") or ""
-    errors: list[str] = []
     raw_key = (e("ENCRYPTION_KEY") or "").strip()
     if raw_key:
         try:
@@ -137,7 +153,10 @@ def load_config(env_file: str | None = ".env") -> Config:
     if ld:
         c.locales_dir = Path(ld)
     c.db_pool_max = max(2, _int(e("DB_POOL_MAX"), 5))
-    c.log_level = (e("LOG_LEVEL") or "info").lower()
+    c.log_level = (e("LOG_LEVEL") or "info").strip().lower()
+    if c.log_level not in ("critical", "error", "warning", "info", "debug", "trace"):
+        errors.append(f"LOG_LEVEL={c.log_level!r} is not one of critical/error/warning/info/debug; using info")
+        c.log_level = "info"
     for n in range(1, 21):
         base = (e(f"PROVIDER_{n}_BASE_URL") or "").strip()
         if not base:
@@ -157,4 +176,5 @@ def load_config(env_file: str | None = ".env") -> Config:
     if not c.app_password:
         errors.append("APP_PASSWORD is not set")
     c.config_errors = errors
+    c.config_notes = notes
     return c

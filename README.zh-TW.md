@@ -48,13 +48,13 @@ English: [README.md](README.md)
 
    多數 Python 面板（egg）會在啟動前自動執行 `pip install -r requirements.txt`；若你的面板沒有，請在啟動指令前加上這一步，或在面板的「Python Packages／requirements file」欄位填入 `requirements.txt`。
 3. **設定環境變數**：在面板的 Startup／Variables 頁面填入，或在伺服器根目錄上傳一個 `.env` 檔（可參考 `.env.example`）。真正的環境變數優先於 `.env` 的值。
-4. **連接埠**：程式會自動讀取面板提供的 `SERVER_PORT`（沒有時用 `PORT`，再沒有則用 8080），並監聽 `0.0.0.0`，通常不需要另外設定。
+4. **連接埠**：程式一律監聽 `0.0.0.0`，連接埠依序取 `PORT`、`SERVER_PORT`，都沒有則用 8080，通常不需要另外設定。連接埠會立即開啟，資料庫在背景連線，因此即使資料庫還在連線中，面板也會判定程式已啟動。
 5. **啟動**後開啟面板分配的網址（例如 `http://你的IP:連接埠/`），以 `APP_PASSWORD` 登入。
 6. 到「設定 → 模型供應商」新增一個相容 OpenAI 的供應商，按「取得模型清單」，再到「設定 → 一般」選擇預設對話模型，就能開始對話。
 
 ### Buildpack／PaaS 平台（Paketo、Heroku 類）
 
-已附 `Procfile`（`web: python app.py`），buildpack 會直接啟動程式，而不是進入互動式 Python。程式監聽 `$PORT`（或 `SERVER_PORT`），預設 8080，平台的容器連接埠請與 `PORT` 一致，或兩者都用 8080。若平台要求填啟動指令，填 `python app.py`。
+已附 `Procfile`（`web: python app.py`），buildpack 會直接啟動程式，而不是進入互動式 Python。程式監聽 `0.0.0.0` 的 `$PORT`（其次 `SERVER_PORT`），預設 8080，平台的容器連接埠請與 `PORT` 一致，或兩者都用 8080。若平台要求填啟動指令，填 `python app.py`。
 
 資料庫結構會在每次啟動時自動套用（編號 SQL 檔，記錄在 `schema_migrations` 表，可重複執行，只做向下相容的變更，絕不刪除使用者資料）。
 
@@ -92,21 +92,9 @@ English: [README.md](README.md)
 
 每個變數皆可設在面板環境變數或 `.env` 檔中。
 
-### SERVER_PORT
-
-內容：HTTP 監聽的連接埠。Pterodactyl 類面板會自動提供。沒有設定時依序改用 `PORT`，最後預設 `8080`。
-
-格式：整數
-
-範例：
-
-```
-SERVER_PORT=25565
-```
-
 ### PORT
 
-內容：`SERVER_PORT` 不存在時使用的連接埠（相容其他平台）。
+內容：HTTP 監聽的連接埠。多數平台（buildpack、PaaS）會自動設定。優先於 `SERVER_PORT`。
 
 格式：整數
 
@@ -116,17 +104,19 @@ SERVER_PORT=25565
 PORT=8080
 ```
 
-### HOST
+### SERVER_PORT
 
-內容：監聽位址。預設 `0.0.0.0`（所有網路介面），面板環境請保持預設。
+內容：`PORT` 不存在時使用的連接埠。Pterodactyl 類面板會自動提供。兩者都沒有設定時使用 `8080`。
 
-格式：IP 位址
+格式：整數
 
 範例：
 
 ```
-HOST=0.0.0.0
+SERVER_PORT=25565
 ```
+
+程式一律監聽 `0.0.0.0`（所有網路介面），不使用 `HOST`。
 
 ### DATABASE_URL（必填）
 
@@ -505,21 +495,6 @@ license: MIT
 - **排程任務預設擁有完整權限**：無人值守執行時，原本需要詢問的呼叫會自動執行（並在任務對話中標示為已自動核准）。如果某個任務不能執行程式、送出請求或修改檔案，請在它所屬的專案中把這些工具設為「關閉」（「關閉」永遠優先），或把任務的核准方式設為「等待」或「拒絕」。
 - 本程式只支援**單一使用者**，請勿與他人共用登入密碼。
 
-## 本機開發與測試
-
-```
-pip install -r requirements-dev.txt
-# 需要一個可建立資料庫的 PostgreSQL；預設連 postgresql://postgres@127.0.0.1:54329/postgres
-TEST_PG_URL=postgresql://postgres@127.0.0.1:5432/postgres pytest
-```
-
-測試會使用真實的 PostgreSQL、moto 模擬的 S3、自製的模擬 LLM 伺服器（串流與工具呼叫）與模擬 MCP 伺服器。沒有 root 權限？可以把 PostgreSQL 安裝到自己的家目錄，例如 `micromamba create -p ~/pgenv -c conda-forge postgresql`，再執行 `initdb -D /tmp/pg17 -A trust -U postgres` 與 `pg_ctl -D /tmp/pg17 -o "-p 54329" start`。
-
-`devtools/`（僅供開發使用，不需部署）內有示範環境、截圖腳本、記憶體量測，以及：
-
-- `e2e_acceptance.py --scenario a|b|c|d|e|f|g|mobile|long`：用 Playwright 實際操作介面，對示範環境（模擬模型會真的發出工具呼叫）進行驗收：上傳資料夾，並讓 Agent 把產出整理進資料夾，包含編輯、移動與核准（a）；下載與 ZIP，解壓縮後逐位元組比對（b）；完整權限、關閉的工具、拒絕與等待的排程執行（c）；切換佈景主題與語言（d）；備份後還原到全新資料庫（e）；重新啟動伺服器（f）；記憶體（g）；手機尺寸畫面；600 則訊息的對話。
-- `perf_v4.py --root <程式碼目錄>`：量測頁面載入、傳輸量、從送出到第一個 token 的時間與長對話，方便比較改版前後；`db_plans.py`：在大量種子資料上量測常用查詢。
-
 ## 專案結構
 
 ```
@@ -529,7 +504,7 @@ agent/
   config.py            環境變數／.env
   db.py                連線池與資料庫遷移
   migrations/*.sql     編號遷移檔（004：工具權限、待辦清單、排程任務；005：資料夾；
-                       006：無人值守預設為完整權限、每個任務的核准方式）
+                       006：無人值守預設為完整權限、每個任務的核准方式；007：規劃模式、回覆版本、復原、搜尋索引、分支標記）
   paths.py             資料夾路徑與檔名規則
   ziputil.py           串流產生的 ZIP 壓縮檔
   i18n.py, locales/    可插拔語系
@@ -553,6 +528,4 @@ agent/
   web/                 FastAPI 應用與路由；static.py（預先壓縮的靜態檔案、ETag）、
                        compress.py（JSON 回應的 gzip 壓縮）
 static/                前端（HTML／CSS／原生 JS；theme.js 在第一次繪製前套用佈景主題）
-tests/                 pytest 測試
-devtools/              開發用工具（不需部署）
 ```

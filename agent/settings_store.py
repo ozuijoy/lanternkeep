@@ -28,6 +28,12 @@ DEFAULTS: dict[str, Any] = {
     "unattended_approval": "allow",  # scheduled runs outside projects: allow | wait | deny
     "run_python_timeout": 30,  # seconds
     "run_python_memory_mb": 256,
+    # v5: context management and usage
+    "default_context_window": 32768,  # tokens, for models without their own value in model_info
+    "auto_compact": False,  # summarize older turns when the context nears the model's limit
+    "compact_threshold": 0.8,  # fraction of the context window that triggers auto-compaction
+    "model_info": {},  # {"<provider_id>::<model>": {"context_window": int, "input_price": float, "output_price": float}}
+    "price_currency": "USD",  # label for the per-1M-token prices
 }
 
 SECRET_KEYS = ("jina_api_key", "tavily_api_key", "serper_api_key", "langsearch_api_key")
@@ -95,8 +101,25 @@ def _validate(key: str, value: Any) -> Any:
             if not 64 <= v <= 4096:
                 raise ValueError
             return v
-        if key == "web_fetch_via_jina":
+        if key in ("web_fetch_via_jina", "auto_compact"):
             return bool(value)
+        if key == "default_context_window":
+            v = int(value)
+            if not 1000 <= v <= 10_000_000:
+                raise ValueError
+            return v
+        if key == "compact_threshold":
+            v = float(value)
+            if not 0.3 <= v <= 0.95:
+                raise ValueError
+            return v
+        if key == "price_currency":
+            v = str(value or "").strip()[:8]
+            if not v or not v.replace("$", "").isalnum():
+                raise ValueError
+            return v
+        if key == "model_info":
+            return clean_model_info(value)
         if isinstance(DEFAULTS[key], str):
             if not isinstance(value, str) or len(value) > 100_000:
                 raise ValueError
@@ -104,6 +127,32 @@ def _validate(key: str, value: Any) -> Any:
     except (TypeError, ValueError) as exc:
         raise AppError("settings.invalid_value", 400, key=key) from exc
     return value
+
+
+def clean_model_info(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or len(value) > 2000:
+        raise ValueError
+    out: dict[str, Any] = {}
+    for ref, info in value.items():
+        if not isinstance(ref, str) or "::" not in ref or len(ref) > 400 or not isinstance(info, dict):
+            raise ValueError
+        clean: dict[str, Any] = {}
+        cw = info.get("context_window")
+        if cw not in (None, "", 0):
+            cw = int(cw)
+            if not 1000 <= cw <= 10_000_000:
+                raise ValueError
+            clean["context_window"] = cw
+        for k in ("input_price", "output_price"):
+            v = info.get(k)
+            if v not in (None, ""):
+                v = float(v)
+                if not 0 <= v <= 100_000:
+                    raise ValueError
+                clean[k] = v
+        if clean:
+            out[ref] = clean
+    return out
 
 
 class SettingsStore:

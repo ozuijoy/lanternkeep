@@ -54,6 +54,32 @@ class ProjectStore:
         row["skill_ids"] = (await self._skill_map(pid)).get(pid, [])
         return row
 
+    async def capacity(self, pid: str) -> dict[str, Any]:
+        """How much of the project's knowledge (instructions + the text of its files, plus global files
+        when it includes them) would fit into its chat model's context window at once (estimated)."""
+        from .tokens import estimate
+
+        p = await self.get(pid)
+        scope = "f.project_id = %s" + (" OR f.project_id IS NULL" if p["use_global_files"] else "")
+        rows = await self.db.fetch(
+            f"""SELECT f.id, f.project_id, f.char_count,
+                       (SELECT string_agg(c.content, '' ORDER BY c.ord) FROM
+                          (SELECT content, ord FROM chunks WHERE file_id=f.id ORDER BY ord LIMIT 3) c) AS sample
+                FROM files f WHERE ({scope}) AND f.status='ready'""", (pid,))
+        files_tokens = {"project": 0, "global": 0}
+        for r in rows:
+            sample = r["sample"] or ""
+            ratio = (estimate(sample) / len(sample)) if sample else 0.25
+            files_tokens["global" if r["project_id"] is None else "project"] += int((r["char_count"] or 0) * ratio)
+        instr = estimate(p["instructions"])
+        ref = p["model"] or await self.svc.settings.get("default_chat_model") or ""
+        window = await self.svc.engine.context_window(ref) if ref else int(await self.svc.settings.get("default_context_window"))
+        total = instr + files_tokens["project"] + files_tokens["global"]
+        return {"instructions_tokens": instr, "project_files_tokens": files_tokens["project"],
+                "global_files_tokens": files_tokens["global"], "files": len(rows), "total_tokens": total,
+                "context_window": window, "model": ref, "percent": round(100 * total / window, 1) if window else None,
+                "fits": total <= window * 0.8, "estimated": True}
+
     async def maybe(self, pid: str | None) -> dict[str, Any] | None:
         if not pid:
             return None

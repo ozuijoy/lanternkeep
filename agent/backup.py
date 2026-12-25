@@ -13,12 +13,15 @@ from .errors import AppError
 from .permissions import TASK_POLICIES, UNATTENDED, clean_map
 from .scheduler import clean_schedule, next_run, tzinfo
 from .settings_store import DEFAULTS
+from .chat import remap_summaries
 from .tools import BUILTIN_MODES
 
 FORMAT = "lanternkeep-backup"
-VERSION = 4  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
+VERSION = 5  # 2: skills, projects, project_skills, model_tags, project_id on chats/files
 # 3: project tool permissions + unattended policy, conversation todos, scheduled tasks
 # 4: folders (files.path and the folders table, empty folders included), task approval_policy
+# 5: conversation mode (build/plan), branch flag; messages are each chat's active path (archived reply
+#    versions and per-turn undo snapshots stay on the instance); compaction summaries keep their place
 
 
 def _iso(v: Any) -> Any:
@@ -59,12 +62,14 @@ async def export_all(db: Database, include_embeddings: bool = False) -> dict[str
         "model_tags": await db.fetch("SELECT provider_id, model, tags FROM model_tags"),
         "conversations": [
             _row(r) for r in await db.fetch(
-                "SELECT id, title, system_prompt, model, project_id, todos, created_at, updated_at FROM conversations"
+                "SELECT id, title, system_prompt, model, project_id, todos, mode, is_branch, branched_from, created_at, "
+                "updated_at FROM conversations"
             )
         ],
         "messages": [
             _row(r) for r in await db.fetch(
-                "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, name, status, meta, created_at FROM messages ORDER BY id"
+                "SELECT id, conversation_id, role, content, tool_calls, tool_call_id, name, status, meta, created_at FROM messages "
+                "WHERE branch_id IS NULL ORDER BY id"
             )
         ],
         "memories": [_row(r) for r in await db.fetch("SELECT id, content, source_conversation_id, created_at FROM memories ORDER BY id")],
@@ -170,18 +175,25 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                     bump("model_tags", cur.rowcount)
                 new_convs: set[str] = set()
                 for c in data.get("conversations") or []:
+                    title = str(c.get("title", ""))
+                    is_branch = bool(c.get("is_branch"))
+                    if title.startswith("\u2442 "):  # v4 marked branches with a title prefix
+                        title, is_branch = title[2:], True
                     cur = await conn.execute(
-                        """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, created_at, updated_at)
-                           VALUES (%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),%s,
+                        """INSERT INTO conversations (id, title, system_prompt, model, project_id, todos, mode, is_branch,
+                                                     branched_from, created_at, updated_at)
+                           VALUES (%s,%s,%s,%s,(SELECT id FROM projects WHERE id=%s),%s,%s,%s,%s,
                                    COALESCE(%s::timestamptz, now()),COALESCE(%s::timestamptz, now()))
                            ON CONFLICT DO NOTHING""",
-                        (c["id"], c.get("title", ""), c.get("system_prompt", ""), c.get("model", ""), c.get("project_id"),
+                        (c["id"], title, c.get("system_prompt", ""), c.get("model", ""), c.get("project_id"),
                          Jsonb(c.get("todos") if isinstance(c.get("todos"), list) else []),
+                         c.get("mode") if c.get("mode") in ("build", "plan") else "build", is_branch, c.get("branched_from"),
                          c.get("created_at"), c.get("updated_at")),
                     )
                     if cur.rowcount:
                         new_convs.add(c["id"])
                     bump("conversations", cur.rowcount)
+                idmaps: dict[str, dict[int, int]] = {}
                 # Messages are imported only for conversations created by this import, so merging
                 # the same backup twice never duplicates a conversation's messages.
                 for m in data.get("messages") or []:
@@ -190,14 +202,19 @@ async def import_merge(db: Database, data: dict[str, Any]) -> dict[str, int]:
                     status = m.get("status") or "done"
                     if status == "streaming":
                         status = "interrupted"
-                    await conn.execute(
+                    meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "vno"}
+                    cur = await conn.execute(
                         """INSERT INTO messages (conversation_id, role, content, tool_calls, tool_call_id, name, status, meta, created_at)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now()))""",
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, now())) RETURNING id""",
                         (m["conversation_id"], m["role"], m.get("content") or "",
                          Jsonb(m["tool_calls"]) if m.get("tool_calls") else None,
-                         m.get("tool_call_id"), m.get("name"), status, Jsonb(m.get("meta") or {}), m.get("created_at")),
+                         m.get("tool_call_id"), m.get("name"), status, Jsonb(meta), m.get("created_at")),
                     )
+                    if isinstance(m.get("id"), int):
+                        idmaps.setdefault(m["conversation_id"], {})[m["id"]] = (await cur.fetchone())["id"]
                     bump("messages", 1)
+                for conv_id, idmap in idmaps.items():  # summaries point at the imported messages
+                    await remap_summaries(conn, conv_id, idmap)
                 existing_mem = {r["content"] for r in await (await conn.execute("SELECT content FROM memories")).fetchall()}
                 for mem in data.get("memories") or []:
                     if mem.get("content") and mem["content"] not in existing_mem:

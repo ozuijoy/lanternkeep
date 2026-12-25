@@ -571,6 +571,13 @@
     "export.assistant": "Assistant",
     "export.tool_call": "Tool call: {name}",
     "export.tool_result": "Tool result: {name}",
-    "export.system_prompt": "System prompt"
+    "export.system_prompt": "System prompt",
+    "chat.branch_badge": "Branch of another chat",
+    "err.changes.nothing_to_undo": "There are no file changes to undo for this reply.",
+    "err.changes.unknown_op": "This file change cannot be undone.",
+    "err.chat.compact_failed": "The model returned no summary; nothing was compacted.",
+    "err.chat.nothing_to_compact": "There is nothing to compact yet.",
+    "err.chat.version_not_found": "That version of the reply no longer exists.",
+    "export.summary": "Summary of earlier messages"
   }
 }

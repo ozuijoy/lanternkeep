@@ -98,7 +98,7 @@ label.check input { width: auto; }
 .project-badge { cursor: pointer; flex: none; max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; background: var(--user-bg); }
 .banner { margin: 10px 18px 0; padding: 8px 12px; border-radius: 8px; background: var(--code-bg); }
 .banner.warn { background: var(--warn-bg); color: var(--warn-text); }
-.messages { flex: 1; overflow-y: auto; padding: 20px 18px; display: flex; flex-direction: column; gap: 12px; }
+.messages { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 20px 18px; display: flex; flex-direction: column; gap: 12px; }
 .welcome { margin: auto; text-align: center; max-width: 520px; }
 .welcome h1 { font-size: 26px; margin-bottom: 6px; }
 .msg { max-width: 860px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
@@ -329,7 +329,7 @@ details.menu > summary::after { content: " \25BE"; }
 }
 
 /* chat: tool cards, diffs, message actions */
-.msg { content-visibility: auto; contain-intrinsic-size: auto 80px; }
+/* No content-visibility on messages: its estimated heights made scroll positions jump (v5 fix). */
 .msg.hidden { display: none; }
 .earlier { text-align: center; }
 details.tool-card { font-size: 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
@@ -405,3 +405,4 @@ pre.diff .hdr { color: var(--muted); font-weight: 600; }
 .ico-edit { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20h4L19 9l-4-4L4 16z'/%3E%3Cpath d='M13.5 6.5l4 4'/%3E%3C/svg%3E"); }
 .ico-regen { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 12a8 8 0 1 1-2.3-5.7'/%3E%3Cpath d='M20 4v5h-5'/%3E%3C/svg%3E"); }
 .ico-branch { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='5' r='2'/%3E%3Ccircle cx='6' cy='19' r='2'/%3E%3Ccircle cx='18' cy='7' r='2'/%3E%3Cpath d='M6 7v10M18 9c0 5-12 3-12 8'/%3E%3C/svg%3E"); }
+.branch-mark { flex: none; width: 12px; height: 12px; color: var(--muted); }

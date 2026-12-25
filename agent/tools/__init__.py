@@ -210,6 +210,9 @@ BUILTIN_MODES = {k: v["modes"] for k, v in TOOLS.items()}
 PROPOSE_TOOLS = {"memory_save", "memory_delete"}
 FILE_CHANGING = {"file_write", "file_edit", "file_delete", "file_move", "folder_create", "run_python"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+# Plan mode (read-only): only these tools are offered; http_request only for GET/HEAD; no MCP tools.
+PLAN_TOOLS = {"knowledge_search", "file_list", "file_read", "file_search", "web_search", "web_fetch", "http_request",
+              "calculator", "current_time", "conversation_search", "todo_write", "todo_read", "memory_list", "load_skill"}
 DISABLED_RESULT = "This tool is turned off in the user's tool permissions."
 
 
@@ -251,9 +254,12 @@ async def build_toolbox(svc: "Services", ctx: dict[str, Any] | None = None) -> T
     glob = await global_permissions(svc)
     proj = (ctx.get("project") or {}).get("tool_permissions") or {}
     search_ok = web.search_ready(*await search_config(svc))
+    plan = ctx.get("mode") == "plan"
     specs: list[dict[str, Any]] = []
     modes: dict[str, str] = {}
     for name, meta in TOOLS.items():
+        if plan and name not in PLAN_TOOLS:
+            continue
         if name == "web_search" and not search_ok:
             continue
         if name == "load_skill" and not ctx.get("skills"):
@@ -267,6 +273,8 @@ async def build_toolbox(svc: "Services", ctx: dict[str, Any] | None = None) -> T
             continue
         modes[name] = mode
         specs.append({"type": "function", "function": {"name": name, **meta["spec"]}})
+    if plan:
+        return ToolBox(specs, {}, modes)
     mcp_specs, mapping = await svc.mcp.tool_specs()
     kept: dict[str, tuple[str, str]] = {}
     for spec in mcp_specs:
@@ -459,6 +467,7 @@ async def run_python(svc: "Services", args: dict[str, Any], ctx: dict[str, Any])
             pid = kb.own_project(ctx)
             ctype = kb.content_type_for(base) if os.path.splitext(base)[1].lower() in kb.WRITE_EXTS else _guess(base)
             row = await svc.files.save_bytes(base, ctype, p.read_bytes(), pid, folder, on_conflict="rename")
+            await svc.changes.created(ctx, row)
             saved.append({"id": row["id"], "path": kb.full_path(row), "name": row["filename"], "size": row["size"]})
         out: dict[str, Any] = {}
         if saved:

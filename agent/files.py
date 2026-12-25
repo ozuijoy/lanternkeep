@@ -546,6 +546,26 @@ class FileService:
                          folder: str = "", on_conflict: str = "rename") -> dict[str, Any]:
         return await self.save_upload(filename, content_type, _BytesReader(data), project_id, folder, on_conflict)
 
+    async def restore_file(self, fid: str, project_id: str | None, folder: str, name: str, content_type: str,
+                           data: bytes) -> dict[str, Any]:
+        """Re-create a deleted file under its old id (undo). Its scope or name may have to change:
+        a deleted project's file becomes global, a taken name gets " (2)"."""
+        if project_id and not await self.db.fetchval("SELECT 1 FROM projects WHERE id=%s", (project_id,)):
+            project_id = None
+        folder = P.norm_folder(folder)
+        await self.ensure_folder(project_id, folder)
+        key = self.storage.key_for(fid)
+        content_type = content_type or "application/octet-stream"
+        await self.storage.put_bytes(key, data, content_type)
+        final = await self._insert_file(fid, project_id, folder, name, content_type, len(data), key, "rename")
+        fd, tmp = tempfile.mkstemp(prefix="lanternkeep-up-")
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        task = asyncio.create_task(self._process(fid, tmp, final, content_type))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return await self.get(fid)
+
     async def replace_content(self, fid: str, data: bytes, content_type: str) -> dict[str, Any]:
         """Overwrite a file's object in S3 and re-index it (chunks, then embeddings in the background)."""
         if not self.storage.enabled:

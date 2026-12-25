@@ -48,13 +48,13 @@ Lanternkeep is a **self-hosted, single-user personal AI agent web app** written 
 
    Most Python panel eggs run `pip install -r requirements.txt` before startup. If yours does not, add that step before the startup command, or put `requirements.txt` in the panel's "Python Packages / requirements file" field.
 3. **Environment variables**: set them on the panel's Startup / Variables page, or upload a `.env` file to the server root (see `.env.example`). Real environment variables win over `.env`.
-4. **Port**: the app reads the panel's `SERVER_PORT` (then `PORT`, then 8080) and listens on `0.0.0.0`, so usually nothing to set.
+4. **Port**: the app always listens on `0.0.0.0` and takes the port from `PORT`, then `SERVER_PORT`, then 8080, so usually nothing to set. The port opens immediately and the database connects in the background, so the panel sees the app as up even while the database is still being reached.
 5. **Start** it, open the address the panel assigned (for example `http://your-ip:port/`), and sign in with `APP_PASSWORD`.
 6. Go to Settings → Model providers, add an OpenAI-compatible provider, press "Fetch models", then pick a default chat model under Settings → General, and start chatting.
 
 ### Buildpack / PaaS platforms (Paketo, Heroku-style)
 
-A `Procfile` (`web: python app.py`) is included, so buildpacks start the app instead of an interactive Python shell. The app listens on `$PORT` (or `SERVER_PORT`), defaulting to 8080, so set the platform's container port to match `PORT` or leave both at 8080. If the platform asks for a start command instead, use `python app.py`.
+A `Procfile` (`web: python app.py`) is included, so buildpacks start the app instead of an interactive Python shell. The app listens on `0.0.0.0` at `$PORT` (then `SERVER_PORT`), defaulting to 8080, so set the platform's container port to match `PORT` or leave both at 8080. If the platform asks for a start command instead, use `python app.py`.
 
 The database schema is applied on every start (numbered SQL files tracked in a `schema_migrations` table; idempotent, backward-compatible changes only, never deletes user data).
 
@@ -92,21 +92,9 @@ Other services (AWS S3, Backblaze B2, MinIO, Wasabi, …) work the same way with
 
 Every variable can be set in the panel's environment or in a `.env` file.
 
-### SERVER_PORT
-
-What: the HTTP port. Pterodactyl-style panels provide it automatically. Falls back to `PORT`, then `8080`.
-
-Format: integer
-
-Example:
-
-```
-SERVER_PORT=25565
-```
-
 ### PORT
 
-What: the port used when `SERVER_PORT` is absent (for other platforms).
+What: the HTTP port. Most platforms (buildpacks, PaaS) set it. Takes priority over `SERVER_PORT`.
 
 Format: integer
 
@@ -116,17 +104,19 @@ Example:
 PORT=8080
 ```
 
-### HOST
+### SERVER_PORT
 
-What: listen address. Defaults to `0.0.0.0` (all interfaces); keep the default on panels.
+What: the port used when `PORT` is absent. Pterodactyl-style panels provide it automatically. If neither is set, the app uses `8080`.
 
-Format: IP address
+Format: integer
 
 Example:
 
 ```
-HOST=0.0.0.0
+SERVER_PORT=25565
 ```
+
+The app always listens on `0.0.0.0` (all interfaces); `HOST` is not used.
 
 ### DATABASE_URL (required)
 
@@ -505,21 +495,6 @@ All UI text lives in `agent/locales/<code>.json`; no language is hard-coded. Eac
 - **Scheduled tasks have full access by default**: a call that would ask runs automatically in an unattended run (and is marked auto-approved in the task's conversation). If a task must not run code, send requests, or change files, turn those tools Off for its project (Off always wins), or set the task's policy to Wait or Deny.
 - The app supports a **single user** only; do not share the login password.
 
-## Local development and tests
-
-```
-pip install -r requirements-dev.txt
-# Needs a PostgreSQL that can create databases; defaults to postgresql://postgres@127.0.0.1:54329/postgres
-TEST_PG_URL=postgresql://postgres@127.0.0.1:5432/postgres pytest
-```
-
-Tests use a real PostgreSQL, S3 mocked with moto, a custom mock LLM server (streaming and tool calls), and a mock MCP server. No root? A PostgreSQL can be installed into your home directory, for example `micromamba create -p ~/pgenv -c conda-forge postgresql`, then `initdb -D /tmp/pg17 -A trust -U postgres` and `pg_ctl -D /tmp/pg17 -o "-p 54329" start`.
-
-`devtools/` (development only, not needed for deployment) holds a demo stack, screenshot scripts, a memory smoke test, and:
-
-- `e2e_acceptance.py --scenario a|b|c|d|e|f|g|mobile|long`: drives the real UI with Playwright against the demo stack (the mock model issues real tool calls): a folder upload and an agent that files its outputs, with edits, moves and approvals (a); downloads and ZIPs, unzipped and compared byte for byte (b); scheduled runs with full access, Off tools, deny and wait (c); theme and language switches (d); backup and restore into a fresh database (e); a server restart (f); memory (g); a phone-sized screen; a 600-message chat.
-- `perf_v4.py --root <checkout>`: page load, bytes transferred, send-to-first-token time, and a long chat, for before/after comparisons; `db_plans.py`: the hot queries on a large seeded database.
-
 ## Layout
 
 ```
@@ -529,7 +504,7 @@ agent/
   config.py            environment / .env
   db.py                connection pool and migrations
   migrations/*.sql     numbered migrations (004: tool permissions, to-dos, scheduled tasks; 005: folders;
-                       006: unattended full access by default, per-task policy)
+                       006: unattended full access by default, per-task policy; 007: plan mode, reply versions, undo, search index, branch flag)
   paths.py             folder path and file name rules
   ziputil.py           streamed ZIP archives
   i18n.py, locales/    pluggable locales
@@ -553,6 +528,4 @@ agent/
   web/                 FastAPI app and routes; static.py (precompressed static files, ETags),
                        compress.py (gzip for JSON responses)
 static/                frontend (HTML / CSS / vanilla JS; theme.js applies the theme before first paint)
-tests/                 pytest tests
-devtools/              development tools (not deployed)
 ```

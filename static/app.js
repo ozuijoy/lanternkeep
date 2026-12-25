@@ -106,6 +106,7 @@
     title.addEventListener('click', function () { openConversation(c.id); closeSidebar(); });
     if (c.active_status) li.appendChild(el('span', { class: 'dot ' + c.active_status, title: t('gen.status_' + c.active_status) }));
     if (c.is_task) li.appendChild(el('span', { class: 'task-mark', title: t('tasks.conv_badge'), 'aria-label': t('tasks.conv_badge'), role: 'img' }));
+    if (c.is_branch) li.appendChild(el('span', { class: 'branch-mark act-ico ico-branch', title: t('chat.branch_badge'), 'aria-label': t('chat.branch_badge'), role: 'img' }));
     li.appendChild(title);
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.rename'), 'aria-label': t('common.rename'), text: '\u270E', onclick: function () { renameConv(c); } }));
     li.appendChild(el('button', { class: 'icon-btn small', title: t('common.delete'), 'aria-label': t('common.delete'), text: '\u2715', onclick: function () { deleteConv(c); } }));
@@ -275,6 +276,11 @@
     if (!force && box.getAttribute('data-conv') === state.conv.id) {
       box.querySelectorAll(':scope > .msg[data-id]').forEach(function (n) { old[n.getAttribute('data-id')] = n; });
     }
+    // Same chat re-rendered (approval, reload, regenerate, edit, branch switch): keep the reader where they were.
+    // Measured before reused nodes move into the fragment, which would empty the box.
+    // Pinned to the bottom stays pinned; otherwise the first visible message keeps its offset.
+    var same = box.getAttribute('data-conv') === state.conv.id;
+    var anchor = same && !isPinned(box) ? scrollAnchor(box) : null;
     var frag = document.createDocumentFragment();
     if (state.renderFrom > 0) frag.appendChild(earlierButton());
     for (var i = state.renderFrom; i < msgs.length; i++) {
@@ -284,14 +290,27 @@
       if (!n || n.getAttribute('data-sig') !== sig || m.status === 'streaming') { n = renderMessage(m, approvalsByCall, results); n.setAttribute('data-sig', sig); }
       frag.appendChild(n);
     }
-    var keepScroll = box.getAttribute('data-conv') === state.conv.id && box.scrollHeight - box.scrollTop - box.clientHeight > 160;
-    var prevTop = box.scrollTop;
-    box.textContent = '';
-    box.appendChild(frag);
+    scrollState.restoring = true;
+    if (same) reconcile(box, Array.prototype.slice.call(frag.childNodes));
+    else { box.textContent = ''; box.appendChild(frag); }
     box.setAttribute('data-conv', state.conv.id);
     stats.fullRenders++;
-    if (keepScroll) box.scrollTop = prevTop; else scrollBottom(true);
+    if (!same) scrollState.pinned = true;
+    if (anchor) restoreAnchor(box, anchor); else scrollBottom(true);
+    scrollState.restoring = false;
     observeEarlier();
+  }
+  // Bring box's children to `want` without detaching nodes that stay: emptying and refilling the
+  // list could reset the scroll position (and trigger "load earlier").
+  function reconcile(box, want) {
+    var keep = new Set(want);
+    var cur = box.firstChild;
+    want.forEach(function (n) {
+      while (cur && !keep.has(cur)) { var gone = cur; cur = cur.nextSibling; box.removeChild(gone); }
+      if (cur === n) cur = cur.nextSibling;
+      else box.insertBefore(n, cur);
+    });
+    while (cur) { var nx = cur.nextSibling; box.removeChild(cur); cur = nx; }
   }
   function earlierButton() {
     return el('div', { class: 'earlier' }, [el('button', { type: 'button', class: 'ghost small', id: 'earlier-btn',
@@ -325,11 +344,38 @@
     var oldBtn = box.querySelector(':scope > .earlier');
     if (oldBtn) oldBtn.replaceWith(frag); else box.insertBefore(frag, box.firstChild);
     box.scrollTop = top + (box.scrollHeight - before);
+    scrollState.lastTop = box.scrollTop;
     observeEarlier();
+  }
+  // scrollState.pinned follows the user's own scrolling (near the bottom = pinned), so content that
+  // grows (streaming, a tool card, an approval) keeps a pinned reader at the bottom and never moves
+  // a reader who scrolled up.
+  var scrollState = { pinned: true, restoring: false, lastTop: 0 };
+  // The scroll event that records a user's scroll arrives a frame later; if content changes first,
+  // a scrollTop that moved away from where we last put it is the user's scroll, not ours.
+  function isPinned(box) {
+    if (scrollState.pinned && Math.abs(box.scrollTop - scrollState.lastTop) > 2 &&
+        box.scrollHeight - box.scrollTop - box.clientHeight >= 80) scrollState.pinned = false;
+    return scrollState.pinned;
+  }
+  function scrollAnchor(box) {
+    var top = box.getBoundingClientRect().top;
+    var nodes = box.querySelectorAll(':scope > .msg[data-id]');
+    for (var i = 0; i < nodes.length; i++) {
+      var r = nodes[i].getBoundingClientRect();
+      if (r.bottom > top + 1) return { id: nodes[i].getAttribute('data-id'), offset: r.top - top, scrollTop: box.scrollTop };
+    }
+    return { id: null, offset: 0, scrollTop: box.scrollTop };
+  }
+  function restoreAnchor(box, a) {
+    var n = a.id && box.querySelector(':scope > .msg[data-id="' + a.id + '"]');
+    if (!n) box.scrollTop = a.scrollTop;
+    else box.scrollTop += (n.getBoundingClientRect().top - box.getBoundingClientRect().top) - a.offset;
+    scrollState.lastTop = box.scrollTop;
   }
   function scrollBottom(force) {
     var box = $('messages');
-    if (force || box.scrollHeight - box.scrollTop - box.clientHeight < 160) box.scrollTop = box.scrollHeight;
+    if (force || isPinned(box)) { box.scrollTop = box.scrollHeight; scrollState.lastTop = box.scrollTop; if (force) scrollState.pinned = true; }
   }
   function busyNow() { return state.genStatus === 'running' || state.genStatus === 'waiting_approval'; }
   // The last assistant message of the conversation's last turn (where Regenerate is offered)
@@ -657,6 +703,7 @@
       }
       var r = await api('POST', '/api/conversations/' + state.conv.id + '/messages', { content: text });
       input.value = ''; autosize();
+      scrollState.pinned = true; scrollBottom(true); // a new message always shows the bottom
       setBusy('running', r.generation_id);
       attach(r.generation_id);
       loadConvs().catch(fail);
@@ -1977,6 +2024,12 @@
 
   // ------------------------------------------------------------------ wiring
   function bindUI() {
+    $('messages').addEventListener('scroll', function () {
+      if (scrollState.restoring) return;
+      var box = $('messages');
+      scrollState.pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      scrollState.lastTop = box.scrollTop;
+    }, { passive: true });
     $('composer').addEventListener('submit', send);
     $('input').addEventListener('input', autosize);
     $('input').addEventListener('keydown', function (e) {

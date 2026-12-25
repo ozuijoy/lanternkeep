@@ -49,6 +49,9 @@ class Services:
         self.conversations = ConversationStore(self)
         self.projects = ProjectStore(self)
         self.engine = Engine(self)
+        from .changes import ChangeLog
+
+        self.changes = ChangeLog(self)
         self.scheduler = Scheduler(self)
         self.db_ready = False
         self._bg: list[asyncio.Task[Any]] = []
@@ -56,7 +59,9 @@ class Services:
     async def start(self) -> None:
         for err in self.cfg.config_errors:
             log.error("config: %s", err)
+        log.info("object storage (S3): %s", "configured" if self.storage.enabled else "not configured (file features off)")
         if self.cfg.database_url:
+            log.info("connecting to the database at %s in the background", self.db.where())
             self._bg.append(asyncio.create_task(self._connect_db()))
         else:
             log.error("DATABASE_URL missing: running without a database")
@@ -78,7 +83,9 @@ class Services:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.error("database not ready (%s); retrying in %.0fs", type(exc).__name__, delay)
+                msg = " ".join(str(exc).split())[:300]
+                log.error("database at %s not ready: %s: %s; the web server keeps running (/healthz shows "
+                          "db=connecting); retrying in %.0fs", self.db.where(), type(exc).__name__, msg, delay)
                 await self.db.close()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)

@@ -49,6 +49,55 @@ def _headers(p: Provider) -> dict[str, str]:
     return h
 
 
+class ThinkSplitter:
+    """Splits streamed content into visible text and <think>...</think> reasoning (models such as
+    DeepSeek-R1 / QwQ served through some gateways put their reasoning inline). Tags may be split
+    across chunks, so a possible tag prefix at the end of a chunk is held back."""
+
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self) -> None:
+        self.inside = False
+        self.buf = ""
+        self.seen_text = False
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        s = self.buf + chunk
+        self.buf = ""
+        while s:
+            tag = self.CLOSE if self.inside else self.OPEN
+            i = s.find(tag)
+            if i >= 0:
+                if i:
+                    out.append(("reasoning" if self.inside else "text", s[:i]))
+                s = s[i + len(tag):]
+                self.inside = not self.inside
+                continue
+            keep = 0  # hold back a partial tag at the end
+            for k in range(min(len(tag) - 1, len(s)), 0, -1):
+                if tag.startswith(s[-k:]):
+                    keep = k
+                    break
+            body = s[:len(s) - keep] if keep else s
+            if body:
+                out.append(("reasoning" if self.inside else "text", body))
+            self.buf = s[len(s) - keep:] if keep else ""
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self.buf:
+            return []
+        b, self.buf = self.buf, ""
+        return [("reasoning" if self.inside else "text", b)]
+
+
+def _rejects_stream_options(status: int, detail: str) -> bool:
+    low = detail.lower()
+    return status in (400, 422) and ("stream_options" in low or "include_usage" in low)
+
+
 async def stream_chat(
     http: httpx.AsyncClient,
     provider: Provider,
@@ -59,10 +108,13 @@ async def stream_chat(
     max_tokens: int | None = None,
     on_retry: Callable[[int, float, str], Awaitable[None]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Yield {"type": "text", "text"} chunks, then one {"type": "done", "tool_calls", "finish_reason",
-    "usage"}. A rate limit (429), a server error (5xx) or a connection failure is retried with
-    exponential backoff (Retry-After honoured) as long as nothing has been streamed yet."""
-    body: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+    """Yield {"type": "text", "text"} and {"type": "reasoning", "text"} chunks, then one
+    {"type": "done", "tool_calls", "finish_reason", "usage"}. Usage is requested with
+    stream_options.include_usage (dropped again if the provider rejects it). A rate limit (429), a
+    server error (5xx) or a connection failure is retried with exponential backoff (Retry-After
+    honoured) as long as nothing has been streamed yet."""
+    body: dict[str, Any] = {"model": model, "messages": messages, "stream": True,
+                            "stream_options": {"include_usage": True}}
     if tools:
         body["tools"] = tools
     if temperature is not None:
@@ -73,7 +125,9 @@ async def stream_chat(
     finish: str | None = None
     usage: dict[str, Any] | None = None
     started = False
-    for attempt in range(MAX_ATTEMPTS):
+    think = ThinkSplitter()
+    attempt = 0
+    while attempt < MAX_ATTEMPTS:
         wait = None
         reason = ""
         try:
@@ -83,6 +137,9 @@ async def stream_chat(
             ) as resp:
                 if resp.status_code >= 400:
                     detail = (await resp.aread())[:500].decode("utf-8", "replace")
+                    if "stream_options" in body and _rejects_stream_options(resp.status_code, detail):
+                        body.pop("stream_options")  # an older server: ask again without it (not a retry)
+                        continue
                     if resp.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
                         wait, reason = _retry_after(resp.headers, attempt), f"HTTP {resp.status_code}"
                     else:
@@ -105,10 +162,15 @@ async def stream_chat(
                             usage = obj["usage"]
                         for choice in obj.get("choices") or []:
                             delta = choice.get("delta") or {}
+                            rtext = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(rtext, str) and rtext:
+                                started = True
+                                yield {"type": "reasoning", "text": rtext}
                             text = delta.get("content")
                             if text:
                                 started = True
-                                yield {"type": "text", "text": text}
+                                for kind, piece in think.feed(text):
+                                    yield {"type": kind, "text": piece}
                             for tc in delta.get("tool_calls") or []:
                                 started = True
                                 idx = tc.get("index", 0)
@@ -134,6 +196,9 @@ async def stream_chat(
         if on_retry:
             await on_retry(attempt + 1, wait, reason)
         await asyncio.sleep(wait)
+        attempt += 1
+    for kind, piece in think.flush():
+        yield {"type": kind, "text": piece}
     tool_calls = []
     for i in sorted(calls):
         c = calls[i]
@@ -142,6 +207,19 @@ async def stream_chat(
         if c["function"]["name"]:
             tool_calls.append(c)
     yield {"type": "done", "tool_calls": tool_calls, "finish_reason": finish, "usage": usage}
+
+
+async def complete(http: httpx.AsyncClient, provider: Provider, model: str, messages: list[dict[str, Any]],
+                   max_tokens: int | None = None) -> tuple[str, dict[str, Any] | None]:
+    """One answer without tools (used for summaries): (text, usage). Reasoning is dropped."""
+    parts: list[str] = []
+    usage = None
+    async for ev in stream_chat(http, provider, model, messages, None, 0.2, max_tokens):
+        if ev["type"] == "text":
+            parts.append(ev["text"])
+        elif ev["type"] == "done":
+            usage = ev.get("usage")
+    return "".join(parts).strip(), usage
 
 
 async def embed(http: httpx.AsyncClient, provider: Provider, model: str, texts: list[str]) -> list[list[float]]:

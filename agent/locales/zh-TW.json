@@ -579,6 +579,13 @@
     "export.assistant": "助理",
     "export.tool_call": "工具呼叫：{name}",
     "export.tool_result": "工具結果：{name}",
-    "export.system_prompt": "系統提示"
+    "export.system_prompt": "系統提示",
+    "chat.branch_badge": "從另一個對話建立的分支",
+    "err.changes.nothing_to_undo": "這則回覆沒有可復原的檔案變更。",
+    "err.changes.unknown_op": "這項檔案變更無法復原。",
+    "err.chat.compact_failed": "模型沒有回傳摘要，未進行壓縮。",
+    "err.chat.nothing_to_compact": "目前還沒有可壓縮的內容。",
+    "err.chat.version_not_found": "這個版本的回覆已不存在。",
+    "export.summary": "較早訊息的摘要"
   }
 }

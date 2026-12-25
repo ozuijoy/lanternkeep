@@ -36,11 +36,21 @@ class Database:
             min_size=1,
             max_size=self.max_size,
             open=False,
-            kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None},
+            kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": None, "connect_timeout": 10},
             check=AsyncConnectionPool.check_connection,
             timeout=15,
         )
         await self.pool.open(wait=True, timeout=30)
+
+    def where(self) -> str:
+        """host:port/dbname of the URL, without user or password (for logs)."""
+        from urllib.parse import urlsplit
+
+        try:
+            u = urlsplit(self.url)
+            return f"{u.hostname or 'localhost'}:{u.port or 5432}{u.path or ''}"
+        except ValueError:
+            return "(unparsable DATABASE_URL)"
 
     async def close(self) -> None:
         if self.pool is not None:

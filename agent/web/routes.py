@@ -246,6 +246,7 @@ class ConversationBody(BaseModel):
     system_prompt: str | None = Field(default=None, max_length=100_000)
     model: str | None = Field(default=None, max_length=400)
     project_id: str | None = Field(default=None, max_length=64)
+    mode: str | None = Field(default=None, max_length=10)
 
 
 @router.get("/api/conversations")
@@ -255,7 +256,8 @@ async def list_conversations(request: Request, q: str = "", project: str = "") -
 
 @router.post("/api/conversations")
 async def create_conversation(body: ConversationBody, request: Request) -> dict[str, Any]:
-    return await S(request).conversations.create(body.title or "", body.system_prompt or "", body.model or "", body.project_id)
+    return await S(request).conversations.create(body.title or "", body.system_prompt or "", body.model or "", body.project_id,
+                                                 body.mode or "build")
 
 
 @router.get("/api/conversations/{cid}")
@@ -276,22 +278,60 @@ async def delete_conversation(cid: str, request: Request) -> dict[str, Any]:
 
 class MessageBody(BaseModel):
     content: str = Field(max_length=200_000)
+    model: str | None = Field(default=None, max_length=400)  # answer this turn with another model
 
 
 @router.post("/api/conversations/{cid}/messages")
 async def send_message(cid: str, body: MessageBody, request: Request) -> dict[str, Any]:
-    gid = await S(request).engine.start(cid, body.content)
+    gid = await S(request).engine.start(cid, body.content, model=body.model)
     return {"generation_id": gid}
 
 
 class RerunBody(BaseModel):
     content: str | None = Field(default=None, max_length=200_000)
+    model: str | None = Field(default=None, max_length=400)
 
 
 @router.post("/api/conversations/{cid}/messages/{mid}/rerun")
 async def rerun_message(cid: str, mid: int, body: RerunBody, request: Request) -> dict[str, Any]:
-    """Regenerate the answer to a user message (no content), or edit it and resend (content)."""
-    return {"generation_id": await S(request).engine.rerun(cid, mid, body.content)}
+    """Regenerate the answer to a user message (no content), or edit it and resend (content). The
+    replaced version is kept (see /versions)."""
+    return {"generation_id": await S(request).engine.rerun(cid, mid, body.content, body.model)}
+
+
+class VersionBody(BaseModel):
+    message_id: int
+    index: int
+
+
+@router.post("/api/conversations/{cid}/versions")
+async def switch_version(cid: str, body: VersionBody, request: Request) -> dict[str, Any]:
+    """Show another version (1-based) of the answer to a user message; returns the conversation."""
+    return await S(request).engine.switch_version(cid, body.message_id, body.index)
+
+
+@router.post("/api/conversations/{cid}/compact")
+async def compact_conversation(cid: str, request: Request) -> dict[str, Any]:
+    """Summarize everything so far (the originals stay); later requests send the summary instead."""
+    return {"message": await S(request).engine.compact_now(cid)}
+
+
+@router.post("/api/conversations/{cid}/turns/{mid}/undo")
+async def undo_turn(cid: str, mid: int, request: Request) -> dict[str, Any]:
+    """Revert every file change the agent made while answering user message `mid`."""
+    svc = S(request)
+    await svc.conversations.get_meta(cid)
+    if await svc.db.fetchrow(
+            "SELECT 1 FROM generations WHERE conversation_id=%s AND status IN ('running','waiting_approval')", (cid,)):
+        raise AppError("chat.busy", 409)
+    if not svc.storage.enabled:
+        raise AppError("storage.not_configured", 503)
+    return await svc.changes.undo_turn(cid, mid)
+
+
+@router.get("/api/search/messages")
+async def search_messages(request: Request, q: str = "", limit: int = 30) -> list[dict[str, Any]]:
+    return await S(request).conversations.search_messages(q[:200], limit)
 
 
 class ForkBody(BaseModel):
@@ -766,6 +806,11 @@ async def create_project(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise AppError("request.invalid", 400)
     return await S(request).projects.create(body)
+
+
+@router.get("/api/projects/{pid}/capacity")
+async def project_capacity(pid: str, request: Request) -> dict[str, Any]:
+    return await S(request).projects.capacity(pid)
 
 
 @router.get("/api/projects/{pid}")

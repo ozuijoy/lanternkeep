@@ -315,6 +315,7 @@ async def file_write(svc: "Services", args: dict[str, Any], ctx: dict[str, Any])
             content = await svc.files.raw_text(existing) + content
         data = content.encode("utf-8")
         _check_size(svc, data)
+        await svc.changes.before_modify(ctx, existing)
         row = await svc.files.replace_content(existing["id"], data, ctype)
         action = "overwritten" if mode == "overwrite" else "appended"
     else:
@@ -327,6 +328,7 @@ async def file_write(svc: "Services", args: dict[str, Any], ctx: dict[str, Any])
         except AppError as exc:
             raise ToolError(f"cannot create folder {folder!r}: a file with that name is in the way") from exc
         row = await svc.files.save_bytes(name, ctype, data, pid, folder, on_conflict="error")
+        await svc.changes.created(ctx, row, created_folders)
         action = "created"
     out = {"ok": True, "action": action, "id": row["id"], "path": full_path(row), "name": row["filename"],
            "size": row["size"], "scope": "project" if row.get("project_id") else "global"}
@@ -358,6 +360,7 @@ async def file_edit(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]) 
     _check_size(svc, data)
     if not data:
         raise ToolError("the edit would leave the file empty")
+    await svc.changes.before_modify(ctx, f)
     row = await svc.files.replace_content(f["id"], data, f.get("content_type") or content_type_for(f["filename"]))
     return {"ok": True, "id": row["id"], "path": full_path(row), "name": row["filename"],
             "replacements": n if args.get("replace_all") else 1,
@@ -378,9 +381,11 @@ async def file_delete(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]
             if not target:
                 raise
         else:
+            await svc.changes.before_delete(ctx, f)
             await svc.files.delete(f["id"])
             return {"ok": True, "deleted": {"id": f["id"], "path": full_path(f), "name": f["filename"]}}
     pid, path = target
+    await svc.changes.before_folder_delete(ctx, pid, path)
     res = await svc.files.delete_folder(pid, path)
     return {"ok": True, "deleted_folder": path + "/", "scope": "project" if pid else "global", **res}
 
@@ -425,6 +430,7 @@ async def file_move(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]) 
             dest = clean_folder(to)
         try:
             res = await svc.files.move_folder(pid, path, dest)
+            await svc.changes.folder_moved(ctx, pid, path, res["path"])
         except AppError as exc:
             raise ToolError({"files.name_taken": f"{dest!r} already exists there",
                              "files.move_into_itself": "a folder cannot be moved into itself",
@@ -451,6 +457,10 @@ async def file_move(svc: "Services", args: dict[str, Any], ctx: dict[str, Any]) 
         dest_name = clean_name(args.get("new_name"), default_ext=ext, text_only=False)
     if (dest_pid, dest_folder, dest_name) == (f["project_id"], f["path"], f["filename"]):
         raise ToolError("nothing to change: give 'to' (a new path or folder), new_name and/or scope")
+    if svc.changes.active(ctx):  # folders the move creates, recorded first so undo removes them last
+        missing = [d for d in P.ancestors(dest_folder) if d and not await svc.files.folder_exists(dest_pid, d)]
+        await svc.changes.folders_created(ctx, dest_pid, missing)
+    await svc.changes.before_move(ctx, f)
     try:
         row = await svc.files.relocate(f["id"], project_id=dest_pid, folder=dest_folder, filename=dest_name)
     except AppError as exc:
@@ -472,6 +482,7 @@ async def folder_create(svc: "Services", args: dict[str, Any], ctx: dict[str, An
         created = await svc.files.ensure_folder(pid, path)
     except AppError as exc:
         raise ToolError(f"cannot create {path!r}: a file with that name is in the way") from exc
+    await svc.changes.folders_created(ctx, pid, created)
     return {"ok": True, "folder": path + "/", "created": created, "already_existed": not created,
             "scope": "project" if pid else "global"}
 

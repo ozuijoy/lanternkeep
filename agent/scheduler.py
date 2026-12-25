@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("agent.scheduler")
 
-TICK_SECONDS = max(1.0, float(os.environ.get("LANTERNKEEP_SCHEDULER_TICK") or 20))  # dev/test override
+TICK_SECONDS = 20.0  # how often due tasks are checked; devtools/demo_stack.py --scheduler-tick changes it
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 COLS = ("id, project_id, name, prompt, schedule, timezone, enabled, model, conversation_id, next_run_at, "
         "last_run_at, last_status, last_error, approval_policy, created_at, updated_at")
@@ -160,6 +160,7 @@ class Scheduler:
     def __init__(self, svc: "Services") -> None:
         self.svc = svc
         self.db = svc.db
+        self.tick_seconds = TICK_SECONDS
 
     # ---------------------------------------------------------------- CRUD
     async def list(self, project_id: str | None = None) -> list[dict[str, Any]]:
@@ -335,4 +336,4 @@ class Scheduler:
                 raise
             except Exception as exc:
                 log.warning("scheduler tick failed: %s", type(exc).__name__)
-            await asyncio.sleep(TICK_SECONDS)
+            await asyncio.sleep(max(0.2, self.tick_seconds))
